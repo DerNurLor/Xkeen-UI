@@ -1,851 +1,1386 @@
+use crate::logger::log;
+use crate::types::{ApiResponse, AppState};
 use axum::Json;
-use axum::http::StatusCode;
-use reqwest::cookie::Jar;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, LOCATION};
-use reqwest::{RequestBuilder, Url};
+use axum::extract::{Query, State};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-#[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-use std::collections::VecDeque;
-use std::io::Read;
-use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::process::Command;
+use url::Url;
+use uuid::Uuid;
 
-const MAX_BYTES: usize = 1024 * 1024;
-const DEFAULT_USER_AGENT: &str = "XKeen-UI";
-type FetchError = (StatusCode, Json<Value>);
+const STORE_PATH: &str = "/opt/etc/xkeen-ui/xray-subscriptions.json";
+const CACHE_DIR: &str = "/opt/etc/xkeen-ui/xray-subscriptions";
+const GENERATED_PATH: &str = "/opt/etc/xray/configs/04_subscriptions.json";
+const XRAY_CONFIG_DIR: &str = "/opt/etc/xray/configs";
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MIN_INTERVAL_MINUTES: u32 = 5;
+const MAX_INTERVAL_MINUTES: u32 = 43_200;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct XraySubscription {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    /// Locally managed collection. Its cache is never replaced by refreshes.
+    pub manual: bool,
+    pub interval_minutes: u32,
+    pub update_on_startup: bool,
+    pub user_agent: String,
+    pub headers: HashMap<String, String>,
+    pub include: String,
+    pub exclude: String,
+    pub tag_prefix: String,
+    /// Prefixes used by Xray selectors/balancers. When several targets are
+    /// selected, the outbound is cloned for every target.
+    pub targets: Vec<String>,
+    /// Stable node tags which must not be emitted into the generated config.
+    pub disabled_nodes: HashSet<String>,
+    /// Per-node target override. Missing entry means "inherit targets".
+    pub node_targets: HashMap<String, Vec<String>>,
+    pub source_file: Option<String>,
+    pub last_updated: Option<u64>,
+    pub last_error: Option<String>,
+    pub node_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingDestination {
+    pub subscription_id: String,
+    pub subscription_name: String,
+    pub server_tag: String,
+    pub server_name: String,
+    pub health_tag: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RoutingOutbound {
+    pub destination: RoutingDestination,
+    pub outbound: Value,
+}
+
+impl Default for XraySubscription {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: "subscription".into(),
+            url: String::new(),
+            enabled: true,
+            manual: false,
+            interval_minutes: 720,
+            update_on_startup: true,
+            user_agent: "Xray/26.11.9".into(),
+            headers: HashMap::new(),
+            include: String::new(),
+            exclude: String::new(),
+            tag_prefix: String::new(),
+            targets: Vec::new(),
+            disabled_nodes: HashSet::new(),
+            node_targets: HashMap::new(),
+            source_file: None,
+            last_updated: None,
+            last_error: None,
+            node_count: 0,
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SubscriptionStore {
+    subscriptions: Vec<XraySubscription>,
+    ignored_legacy_files: HashSet<String>,
+}
 
 #[derive(Deserialize)]
-pub struct FetchSubscription {
-    pub(crate) url: String,
+pub struct SubscriptionQuery {
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RefreshRequest {
     #[serde(default)]
-    pub(crate) headers: String,
+    id: Option<String>,
 }
 
-fn error(message: &str) -> FetchError {
-    (StatusCode::BAD_REQUEST, Json(json!({ "error": message })))
-}
-
-fn public_address(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_documentation()
-                && !ip.is_unspecified()
-                && !ip.is_broadcast()
-                && a != 0
-                && a < 224
-                && !(a == 100 && (64..=127).contains(&b))
-                && !(a == 198 && (18..=19).contains(&b))
-                && !(a == 192 && b == 0)
-                && !(a == 192 && b == 88 && c == 99)
-        }
-        IpAddr::V6(ip) => {
-            let segments = ip.segments();
-            // Only global unicast. Exclude transition and special-purpose prefixes.
-            segments[0] & 0xe000 == 0x2000
-                && segments[0] != 0x2002
-                && !(segments[0] == 0x2001 && (segments[1] < 0x0200 || segments[1] == 0xdb8))
-        }
-    }
-}
-
-#[derive(Clone, Default, Deserialize, Serialize)]
-pub(crate) struct Validators {
-    resource: String,
-    etag: Option<String>,
-    last_modified: Option<String>,
-}
-
-struct Downloaded {
-    content: Option<String>,
-    usage: serde_json::Map<String, Value>,
-    validators: Validators,
-    profile_title: Option<String>,
-}
-
-pub async fn fetch(Json(input): Json<FetchSubscription>) -> Result<Json<Value>, FetchError> {
-    #[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-    let url = input.url.clone();
-    #[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-    let headers = input.headers.clone();
-    let response = fetch_with_validators(input, Validators::default()).await?;
-    #[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-    let response = remember_preview(&url, &headers, response).await?;
-    Ok(Json(response))
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-struct CachedPreview {
-    id: String,
-    profile: String,
-    expires: tokio::time::Instant,
-    body: String,
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-const MAX_PREVIEW_ENTRIES: usize = 4;
-#[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-const MAX_PREVIEW_CACHE_BYTES: usize = 4 * 1024 * 1024;
-#[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-static PREVIEW: tokio::sync::Mutex<VecDeque<CachedPreview>> = tokio::sync::Mutex::const_new(VecDeque::new());
-
-#[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-async fn remember_preview(url: &str, headers: &str, mut response: Value) -> Result<Value, FetchError> {
-    let body = response.to_string();
-    if body.len() > 2 * MAX_BYTES {
-        return Err(error("Предпросмотр подписки превышает 2 МБ"));
-    }
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let mut previews = PREVIEW.lock().await;
-    let now = tokio::time::Instant::now();
-    previews.retain(|preview| preview.expires > now);
-    while previews.len() >= MAX_PREVIEW_ENTRIES
-        || previews.iter().map(|preview| preview.body.len()).sum::<usize>() + body.len() > MAX_PREVIEW_CACHE_BYTES
-    {
-        previews.pop_back();
-    }
-    previews.push_front(CachedPreview {
-        id: id.clone(),
-        profile: subscription_revision(url, headers, &Value::Null),
-        expires: now + Duration::from_secs(300),
-        body,
-    });
-    response["preview_revision"] = json!(id);
-    Ok(response)
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-pub(crate) async fn load_preview(id: &str, url: &str, headers: &str) -> Result<Value, String> {
-    let mut cached = PREVIEW.lock().await;
-    let now = tokio::time::Instant::now();
-    cached.retain(|preview| preview.expires > now);
-    let profile = subscription_revision(url, headers, &Value::Null);
-    let preview = cached
-        .iter()
-        .find(|preview| preview.id == id && preview.profile == profile)
-        .ok_or("Предпросмотр устарел. Загрузите подписку снова.")?;
-    serde_json::from_str(&preview.body).map_err(|_| "Не удалось прочитать предпросмотр".into())
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-pub(crate) async fn prune_previews(used: Option<&str>) {
-    let now = tokio::time::Instant::now();
-    PREVIEW
-        .lock()
-        .await
-        .retain(|preview| preview.expires > now && used != Some(preview.id.as_str()));
-}
-
-#[cfg(any(test, target_arch = "aarch64", target_arch = "mips"))]
-fn subscription_revision(url: &str, headers: &str, response: &Value) -> String {
-    let canonical = parse_request_headers(headers).ok().map(|headers| {
-        let mut values = std::collections::BTreeMap::new();
-        for (name, value) in &headers {
-            values.insert(name.as_str().to_owned(), value.as_bytes().to_vec());
-        }
-        values
-            .entry("user-agent".into())
-            .or_insert_with(|| DEFAULT_USER_AGENT.as_bytes().to_vec());
-        values
-    });
-    let nodes = &response["nodes"];
-    let identities = &response["identities"];
-    let invalid_headers = canonical.is_none().then_some(headers);
-    let payload = serde_json::to_vec(&(url.trim(), canonical, invalid_headers, nodes, identities)).unwrap_or_default();
-    format!("{:x}", md5::compute(payload))
-}
-
-fn parse_request_headers(raw: &str) -> Result<HeaderMap, &'static str> {
-    let mut headers = HeaderMap::new();
-    if raw.len() > 8192 {
-        return Err("Заголовки превышают 8 КБ");
-    }
-    for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let (key, value) = line.split_once(':').ok_or("Формат заголовка: Имя: значение")?;
-        let key = HeaderName::from_bytes(key.trim().as_bytes()).map_err(|_| "Некорректное имя заголовка")?;
-        if matches!(
-            key.as_str(),
-            "host"
-                | "content-length"
-                | "transfer-encoding"
-                | "connection"
-                | "upgrade"
-                | "proxy-authorization"
-                | "if-none-match"
-                | "if-modified-since"
-                | "accept-encoding"
-        ) {
-            return Err("Этот заголовок нельзя установить вручную");
-        }
-        let value = HeaderValue::from_str(value.trim()).map_err(|_| "Некорректное значение заголовка")?;
-        if key.as_str() == "x-hwid" && headers.get(&key).is_some_and(|previous| previous != value) {
-            return Err("Указаны конфликтующие значения x-hwid");
-        }
-        headers.insert(key, value);
-    }
-    Ok(headers)
-}
-
-pub(crate) async fn fetch_with_validators(
-    input: FetchSubscription, validators: Validators,
-) -> Result<Value, FetchError> {
-    let url = Url::parse(&input.url).map_err(|_| error("Некорректный URL подписки"))?;
-    let headers = parse_request_headers(&input.headers).map_err(error)?;
-    let Downloaded {
-        content,
-        usage,
-        validators,
-        profile_title,
-    } = tokio::time::timeout(Duration::from_secs(20), download(url, headers, validators))
-        .await
-        .map_err(|_| error("Подписка не ответила вовремя"))??;
-    let Some(content) = content else {
-        return Ok(json!({ "not_modified": true, "usage": usage, "validators": validators }));
-    };
-    #[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-    {
-        let nodes = crate::xray_subscription_generator::parse(content)
-            .await
-            .map_err(error)?;
-        let identities =
-            crate::xray_subscription_nodes::subscription_identities(&nodes, &Default::default()).map_err(error)?;
-        Ok(
-            json!({ "nodes": nodes, "identities": identities, "usage": usage, "managed": true, "validators": validators, "profile_title": profile_title }),
-        )
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "mips")))]
-    Ok(json!({ "content": content, "usage": usage, "profile_title": profile_title }))
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-pub async fn preview(Json(input): Json<PreviewSubscription>) -> Result<Json<Value>, FetchError> {
-    let nodes = crate::xray_subscription_generator::parse(input.content)
-        .await
-        .map_err(error)?;
-    let identities =
-        crate::xray_subscription_nodes::subscription_identities(&nodes, &Default::default()).map_err(error)?;
-    Ok(Json(json!({ "nodes": nodes, "identities": identities })))
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
 #[derive(Deserialize)]
-pub struct PreviewSubscription {
-    content: String,
+pub struct ManualNodesRequest {
+    #[serde(default)]
+    subscription_id: Option<String>,
+    #[serde(default = "default_manual_name")]
+    name: String,
+    links: String,
+    #[serde(default)]
+    targets: Vec<String>,
 }
 
-fn add_origin_headers(request: RequestBuilder, initial: &Url, url: &Url, headers: &HeaderMap) -> RequestBuilder {
-    if url.origin() == initial.origin() {
-        request.headers(headers.clone())
-    } else {
-        request
-    }
+#[derive(Deserialize)]
+pub struct DeleteNodeQuery {
+    id: Option<String>,
+    tag: Option<String>,
 }
 
-async fn download(url: Url, headers: HeaderMap, validators: Validators) -> Result<Downloaded, FetchError> {
-    download_with_client(url, headers, validators, async |host, port, cookies| {
-        let addresses: Vec<_> = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|_| error(&format!("Не удалось разрешить домен {host}")))?
-            .collect();
-        if addresses.is_empty() || addresses.iter().any(|addr| !public_address(addr.ip())) {
-            return Err(error("Адрес подписки должен быть публичным"));
-        }
-        subscription_client(cookies)
-            .resolve_to_addrs(host, &addresses)
-            .build()
-            .map_err(|_| error("Не удалось создать запрос"))
-    })
-    .await
+fn default_manual_name() -> String {
+    "Ручные серверы".into()
 }
 
-fn subscription_client(cookies: Arc<Jar>) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .no_proxy()
-        .user_agent(DEFAULT_USER_AGENT)
-        .cookie_provider(cookies)
-        .redirect(reqwest::redirect::Policy::none())
+fn response<T: Serialize>(success: bool, error: Option<String>, data: Option<T>) -> Response {
+    Json(ApiResponse { success, error, data }).into_response()
 }
 
-async fn download_with_client(
-    mut url: Url, headers: HeaderMap, validators: Validators,
-    mut client_for: impl AsyncFnMut(&str, u16, Arc<Jar>) -> Result<reqwest::Client, FetchError>,
-) -> Result<Downloaded, FetchError> {
-    let initial = url.clone();
-    let cookies = Arc::new(Jar::default());
-    for _ in 0..=4 {
-        let host = match url.domain() {
-            Some(host) if !host.is_empty() => host,
-            _ => return Err(error("Укажите доменное имя подписки")),
-        };
-        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-            return Err(error("Нужен HTTPS URL без логина и пароля"));
-        }
-        let client = client_for(host, url.port_or_known_default().unwrap_or(443), cookies.clone()).await?;
-        let resource = format!("{:x}", md5::compute(url.as_str()));
-        let conditional =
-            resource == validators.resource && (validators.etag.is_some() || validators.last_modified.is_some());
-        let request = || {
-            let mut request = client.get(url.clone()).header("accept-encoding", "gzip");
-            if conditional {
-                if let Some(etag) = &validators.etag {
-                    request = request.header("if-none-match", etag);
-                }
-                if let Some(last_modified) = &validators.last_modified {
-                    request = request.header("if-modified-since", last_modified);
-                }
-            }
-            add_origin_headers(request, &initial, &url, &headers)
-        };
-        let request_error = |_| error(&format!("Не удалось загрузить подписку с {host}"));
-        let mut response = request().send().await.map_err(request_error)?;
-        if response.status() == StatusCode::NOT_MODIFIED {
-            if !conditional {
-                return Err(error("Сервер вернул 304 без кеш-валидатора"));
-            }
-            let header = |key| {
-                response
-                    .headers()
-                    .get(key)
-                    .and_then(|value| value.to_str().ok())
-                    .filter(|value| value.len() <= 1024)
-                    .map(str::to_owned)
-            };
-            let validators = Validators {
-                resource,
-                etag: header("etag").or(validators.etag),
-                last_modified: header("last-modified").or(validators.last_modified),
-            };
-            return Ok(Downloaded {
-                content: None,
-                usage: subscription_usage(response.headers()),
-                validators,
-                profile_title: None,
-            });
-        }
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = retry_delay(response.headers());
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({ "error": "Провайдер ограничил частоту запросов", "retry_after": retry_after })),
-            ));
-        }
-        if response.status().is_redirection() {
-            let target = response
-                .headers()
-                .get(LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| error("Сервер не указал адрес перенаправления"))?;
-            url = url.join(target).map_err(|_| error("Некорректное перенаправление"))?;
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn load_store() -> Result<SubscriptionStore, String> {
+    let mut store = match std::fs::read_to_string(STORE_PATH) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("Ошибка чтения подписок: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SubscriptionStore::default()),
+        Err(e) => Err(format!("Ошибка чтения подписок: {e}")),
+    }?;
+    for imported in discover_legacy_subscriptions() {
+        let Some(path) = imported.source_file.as_ref() else {
             continue;
-        }
-        if !response.status().is_success() {
-            return Err(error(&format!(
-                "{host}: сервер подписки вернул HTTP {}",
-                response.status().as_u16()
-            )));
-        }
-        let usage = subscription_usage(response.headers());
-        let profile_title = response.headers().get("profile-title").and_then(|value| {
-            let text = std::str::from_utf8(value.as_bytes()).ok()?.trim();
-            let title = if let Some(encoded) = text.strip_prefix("base64:") {
-                #[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-                {
-                    use base64::Engine as _;
-                    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-                    String::from_utf8(
-                        STANDARD
-                            .decode(encoded)
-                            .or_else(|_| STANDARD_NO_PAD.decode(encoded))
-                            .ok()?,
-                    )
-                    .ok()?
-                }
-                #[cfg(not(any(target_arch = "aarch64", target_arch = "mips")))]
-                {
-                    let _ = encoded;
-                    return None;
-                }
-            } else {
-                text.to_owned()
-            };
-            (!title.trim().is_empty() && title.len() <= 256 && !title.chars().any(char::is_control)).then_some(title)
-        });
-        let header = |key| {
-            response
-                .headers()
-                .get(key)
-                .and_then(|value| value.to_str().ok())
-                .filter(|value| value.len() <= 1024)
-                .map(str::to_owned)
         };
-        let validators = Validators {
-            resource,
-            etag: header("etag"),
-            last_modified: header("last-modified"),
-        };
-        let encoding = header("content-encoding");
-        let is_gzip = content_encoding_is_gzip(encoding.as_deref())?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| error("Не удалось прочитать подписку"))?
+        if !store.ignored_legacy_files.contains(path)
+            && !store
+                .subscriptions
+                .iter()
+                .any(|item| item.source_file.as_ref() == Some(path))
         {
-            if bytes.len() + chunk.len() > MAX_BYTES {
-                return Err(error("Подписка превышает 1 МБ"));
-            }
-            bytes.extend_from_slice(&chunk);
+            store.subscriptions.push(imported);
         }
-        let content = if is_gzip {
-            tokio::task::spawn_blocking(move || decompress_gzip(&bytes))
-                .await
-                .map_err(|_| error("Ошибка распаковки подписки"))??
-        } else {
-            bytes
-        };
-        let content = String::from_utf8(content).map_err(|_| error("Подписка не в кодировке UTF-8"))?;
-        return Ok(Downloaded {
-            content: Some(content),
-            usage,
-            validators,
-            profile_title,
-        });
     }
-    Err(error("Слишком много перенаправлений"))
+    Ok(store)
 }
 
-fn content_encoding_is_gzip(value: Option<&str>) -> Result<bool, FetchError> {
-    match value.map(str::trim).unwrap_or("identity").to_ascii_lowercase().as_str() {
-        "" | "identity" => Ok(false),
-        "gzip" => Ok(true),
-        _ => Err(error("Провайдер вернул неподдерживаемый Content-Encoding")),
-    }
-}
-
-fn retry_delay(headers: &HeaderMap) -> u64 {
-    let delay = headers
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            value.parse::<u64>().ok().or_else(|| {
-                chrono::DateTime::parse_from_rfc2822(value)
-                    .ok()
-                    .map(|date| (date.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64)
-            })
-        });
-    delay.unwrap_or(300).clamp(30, 86400)
-}
-
-fn decompress_gzip(compressed: &[u8]) -> Result<Vec<u8>, FetchError> {
-    let mut expanded = Vec::new();
-    flate2::read::MultiGzDecoder::new(compressed)
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut expanded)
-        .map_err(|_| error("Ошибка распаковки подписки"))?;
-    if expanded.len() > MAX_BYTES {
-        return Err(error("Подписка превышает 1 МБ после распаковки"));
-    }
-    Ok(expanded)
-}
-
-fn subscription_usage(headers: &HeaderMap) -> serde_json::Map<String, Value> {
-    headers
-        .get("subscription-userinfo")
-        .and_then(|value| value.to_str().ok())
-        .into_iter()
-        .flat_map(|value| value.split(';'))
-        .filter_map(|field| {
-            let (key, value) = field.split_once('=')?;
-            let key = key.trim().to_ascii_lowercase();
-            if !matches!(key.as_str(), "upload" | "download" | "total" | "expire") {
+fn discover_legacy_subscriptions() -> Vec<XraySubscription> {
+    let Ok(entries) = std::fs::read_dir(XRAY_CONFIG_DIR) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            if !entry.file_type().ok()?.is_file()
+                || !name.ends_with(".json")
+                || !name.to_ascii_lowercase().contains("subscription")
+                || path == Path::new(GENERATED_PATH)
+            {
                 return None;
             }
-            let number: u64 = value.trim().parse().ok()?;
-            Some((key, json!(number)))
+            legacy_subscription_from_path(&path)
         })
         .collect()
 }
 
-pub fn preview_routes() -> axum::Router<crate::types::AppState> {
-    let router = axum::Router::new();
-    #[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-    let router = router.route("/api/xray/subscriptions/preview", axum::routing::post(preview));
-    router
+fn legacy_subscription_from_path(path: &Path) -> Option<XraySubscription> {
+    let bytes = std::fs::read(path).ok()?;
+    let nodes = parse_cached_outbounds(&bytes).ok()?;
+    let path_text = path.to_string_lossy().into_owned();
+    let modified = std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(XraySubscription {
+        id: format!("legacy-{:x}", md5::compute(path_text.as_bytes())),
+        name: path.file_stem()?.to_string_lossy().replace('_', " "),
+        url: String::new(),
+        enabled: true,
+        manual: false,
+        interval_minutes: 720,
+        update_on_startup: false,
+        user_agent: "Xray/26.11.9".into(),
+        headers: HashMap::new(),
+        include: String::new(),
+        exclude: String::new(),
+        tag_prefix: String::new(),
+        targets: Vec::new(),
+        disabled_nodes: HashSet::new(),
+        node_targets: HashMap::new(),
+        source_file: Some(path_text),
+        last_updated: Some(modified),
+        last_error: None,
+        node_count: nodes.len(),
+    })
 }
 
-pub fn managed_routes() -> axum::Router<crate::types::AppState> {
-    #[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-    return crate::xray_managed_subscriptions::routes();
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "mips")))]
-    axum::Router::new()
+fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("Некорректный путь")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn save_store(store: &SubscriptionStore) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?;
+    atomic_write(Path::new(STORE_PATH), &bytes)
+}
+
+fn validate_subscription(sub: &mut XraySubscription) -> Result<(), String> {
+    sub.name = sub.name.trim().to_string();
+    sub.url = sub.url.trim().to_string();
+    sub.tag_prefix = sub.tag_prefix.trim().to_string();
+    sub.targets = normalize_targets(std::mem::take(&mut sub.targets))?;
+    let mut node_targets = HashMap::new();
+    for (tag, targets) in std::mem::take(&mut sub.node_targets) {
+        let tag = tag.trim().to_string();
+        if tag.is_empty() || tag.len() > 256 || tag.contains(['\r', '\n']) {
+            return Err("Некорректное имя сервера в назначениях".into());
+        }
+        node_targets.insert(tag, normalize_targets(targets)?);
+    }
+    sub.node_targets = node_targets;
+    sub.disabled_nodes = std::mem::take(&mut sub.disabled_nodes)
+        .into_iter()
+        .map(|tag| tag.trim().to_string())
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    if sub.id.trim().is_empty() {
+        sub.id = Uuid::new_v4().to_string();
+    }
+    if sub.name.is_empty() {
+        return Err("Название подписки не задано".into());
+    }
+    if sub.url.is_empty() && sub.source_file.is_none() && !sub.manual {
+        return Err("URL подписки не задан".into());
+    }
+    if !sub.url.is_empty() {
+        let url = Url::parse(&sub.url).map_err(|_| "Некорректный URL подписки")?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err("Поддерживаются только HTTP/HTTPS подписки".into());
+        }
+    }
+    if !(MIN_INTERVAL_MINUTES..=MAX_INTERVAL_MINUTES).contains(&sub.interval_minutes) {
+        return Err(format!(
+            "Интервал должен быть {MIN_INTERVAL_MINUTES}–{MAX_INTERVAL_MINUTES} минут"
+        ));
+    }
+    for key in sub.headers.keys() {
+        if key.trim().is_empty() || key.contains(['\r', '\n']) {
+            return Err("Некорректное имя HTTP-заголовка".into());
+        }
+    }
+    Ok(())
+}
+
+fn normalize_targets(targets: Vec<String>) -> Result<Vec<String>, String> {
+    let mut result = Vec::new();
+    for target in targets {
+        let target = target.trim().to_string();
+        if target.is_empty() {
+            continue;
+        }
+        if target.len() > 96 || target.contains(['\r', '\n']) {
+            return Err("Некорректная группа маршрутизации".into());
+        }
+        if !result.contains(&target) {
+            result.push(target);
+        }
+    }
+    if result.len() > 32 {
+        return Err("Для одной подписки можно выбрать не более 32 групп".into());
+    }
+    Ok(result)
+}
+
+fn collect_selector_targets(value: &Value, output: &mut HashSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                if matches!(key.as_str(), "selector" | "subjectSelector")
+                    && let Some(items) = value.as_array()
+                {
+                    for item in items.iter().filter_map(Value::as_str) {
+                        let item = item.trim();
+                        if !item.is_empty() {
+                            output.insert(item.to_string());
+                        }
+                    }
+                }
+                collect_selector_targets(value, output);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_selector_targets(item, output);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn discover_routing_targets(store: &SubscriptionStore) -> Vec<String> {
+    let mut targets = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(XRAY_CONFIG_DIR) {
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if !entry.file_type().is_ok_and(|kind| kind.is_file())
+                || path.extension().and_then(|v| v.to_str()) != Some("json")
+            {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(path)
+                && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+            {
+                collect_selector_targets(&value, &mut targets);
+            }
+        }
+    }
+    for subscription in &store.subscriptions {
+        targets.extend(subscription.targets.iter().cloned());
+        for node_targets in subscription.node_targets.values() {
+            targets.extend(node_targets.iter().cloned());
+        }
+    }
+    let mut targets: Vec<_> = targets.into_iter().collect();
+    targets.sort_by_key(|target| target.to_lowercase());
+    targets
+}
+
+pub async fn get_subscriptions() -> Response {
+    match load_store() {
+        Ok(store) => {
+            let targets = discover_routing_targets(&store);
+            response(
+                true,
+                None,
+                Some(json!({ "subscriptions": store.subscriptions, "targets": targets })),
+            )
+        }
+        Err(e) => response::<Value>(false, Some(e), None),
+    }
+}
+
+fn parse_cached_outbounds(bytes: &[u8]) -> Result<Vec<Value>, String> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|e| format!("Ошибка чтения кэша подписки: {e}"))?;
+    value
+        .get("outbounds")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| "В кэше подписки отсутствует массив outbounds".into())
+}
+
+/// Возвращает реальные outbound-объекты одной подписки для проверки через
+/// существующий `/api/healthcheck`. Полный список не включается в основной GET,
+/// чтобы не передавать конфигурации всех узлов при каждом открытии менеджера.
+pub async fn get_subscription_nodes(Query(query): Query<SubscriptionQuery>) -> Response {
+    let Some(id) = query.id.filter(|id| !id.trim().is_empty()) else {
+        return response::<Value>(false, Some("Не указан id".into()), None);
+    };
+    let store = match load_store() {
+        Ok(store) => store,
+        Err(e) => return response::<Value>(false, Some(e), None),
+    };
+    let Some(subscription) = store.subscriptions.iter().find(|sub| sub.id == id) else {
+        return response::<Value>(false, Some("Подписка не найдена".into()), None);
+    };
+    let source = subscription
+        .source_file
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cache_path(&id));
+    let bytes = match std::fs::read(&source) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return response::<Value>(
+                false,
+                Some("Кэш подписки отсутствует — сначала обновите её".into()),
+                None,
+            );
+        }
+        Err(e) => return response::<Value>(false, Some(format!("Ошибка чтения кэша подписки: {e}")), None),
+    };
+    match parse_cached_outbounds(&bytes) {
+        Ok(nodes) => response(true, None, Some(json!({ "id": id, "nodes": nodes }))),
+        Err(e) => response::<Value>(false, Some(e), None),
+    }
+}
+
+fn append_nodes_with_unique_tags(existing: &mut Vec<Value>, added: Vec<Value>) -> Vec<String> {
+    let mut used: HashSet<String> = existing
+        .iter()
+        .filter_map(|node| node.get("tag").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let mut added_tags = Vec::new();
+    for mut node in added {
+        let requested = node
+            .get("tag")
+            .and_then(Value::as_str)
+            .unwrap_or("Ручной сервер")
+            .to_string();
+        let mut tag = requested.clone();
+        let mut suffix = 2;
+        while !used.insert(tag.clone()) {
+            tag = format!("{requested} ({suffix})");
+            suffix += 1;
+        }
+        if let Some(object) = node.as_object_mut() {
+            object.insert("tag".into(), Value::String(tag.clone()));
+        }
+        added_tags.push(tag);
+        existing.push(node);
+    }
+    added_tags
+}
+
+pub async fn post_subscription_nodes(
+    State(state): State<AppState>, Json(request): Json<ManualNodesRequest>,
+) -> Response {
+    if request.links.trim().is_empty() {
+        return response::<Value>(false, Some("Вставьте хотя бы одну ссылку сервера".into()), None);
+    }
+    if request.links.len() > MAX_BODY_BYTES {
+        return response::<Value>(false, Some("Список серверов слишком большой".into()), None);
+    }
+    let name = request.name.trim();
+    if name.is_empty() || name.len() > 96 || name.contains(['\r', '\n']) {
+        return response::<Value>(false, Some("Некорректное название группы".into()), None);
+    }
+    let targets = match normalize_targets(request.targets) {
+        Ok(targets) => targets,
+        Err(error) => return response::<Value>(false, Some(error), None),
+    };
+
+    let _guard = state.app_config_lock.lock().await;
+    let mut store = match load_store() {
+        Ok(store) => store,
+        Err(error) => return response::<Value>(false, Some(error), None),
+    };
+    let selected_index = request
+        .subscription_id
+        .as_deref()
+        .and_then(|id| store.subscriptions.iter().position(|item| item.id == id));
+    let existing_index = store
+        .subscriptions
+        .iter()
+        .position(|item| item.manual && item.name.eq_ignore_ascii_case(name));
+    if selected_index.is_none()
+        && existing_index.is_none()
+        && store
+            .subscriptions
+            .iter()
+            .any(|item| item.name.eq_ignore_ascii_case(name))
+    {
+        return response::<Value>(
+            false,
+            Some("Это название уже используется подпиской — выберите другое".into()),
+            None,
+        );
+    }
+    let index = if let Some(index) = selected_index.or(existing_index) {
+        if !store.subscriptions[index].manual {
+            return response::<Value>(
+                false,
+                Some("Ручные серверы можно добавлять только в локальную группу".into()),
+                None,
+            );
+        }
+        index
+    } else {
+        let subscription = XraySubscription {
+            name: name.to_string(),
+            manual: true,
+            update_on_startup: false,
+            ..Default::default()
+        };
+        store.subscriptions.push(subscription);
+        store.subscriptions.len() - 1
+    };
+
+    let parsed = match parse_subscription(request.links.as_bytes(), &store.subscriptions[index]) {
+        Ok(nodes) => nodes,
+        Err(error) => return response::<Value>(false, Some(error), None),
+    };
+    let id = store.subscriptions[index].id.clone();
+    let mut nodes = std::fs::read(cache_path(&id))
+        .ok()
+        .and_then(|bytes| parse_cached_outbounds(&bytes).ok())
+        .unwrap_or_default();
+    let added_tags = append_nodes_with_unique_tags(&mut nodes, parsed);
+    for tag in &added_tags {
+        if !targets.is_empty() {
+            store.subscriptions[index]
+                .node_targets
+                .insert(tag.clone(), targets.clone());
+        }
+    }
+    let bytes = match serde_json::to_vec_pretty(&json!({ "outbounds": nodes })) {
+        Ok(bytes) => bytes,
+        Err(error) => return response::<Value>(false, Some(error.to_string()), None),
+    };
+    if let Err(error) = atomic_write(&cache_path(&id), &bytes) {
+        return response::<Value>(false, Some(error), None);
+    }
+    store.subscriptions[index].node_count = nodes.len();
+    store.subscriptions[index].last_updated = Some(now());
+    store.subscriptions[index].last_error = None;
+    if let Err(error) = save_store(&store).and_then(|_| rebuild_generated(&store)) {
+        return response::<Value>(false, Some(error), None);
+    }
+    if let Err(error) = restart_xray(&state).await {
+        return response::<Value>(false, Some(error), None);
+    }
+    let routing_targets = discover_routing_targets(&store);
+    response(
+        true,
+        None,
+        Some(json!({
+            "subscriptions": store.subscriptions,
+            "targets": routing_targets,
+            "subscription_id": id,
+            "added": added_tags.len(),
+        })),
+    )
+}
+
+pub async fn delete_subscription_node(State(state): State<AppState>, Query(query): Query<DeleteNodeQuery>) -> Response {
+    let Some(id) = query.id.filter(|value| !value.trim().is_empty()) else {
+        return response::<Value>(false, Some("Не указана группа".into()), None);
+    };
+    let Some(tag) = query.tag.filter(|value| !value.trim().is_empty()) else {
+        return response::<Value>(false, Some("Не указан сервер".into()), None);
+    };
+    let _guard = state.app_config_lock.lock().await;
+    let mut store = match load_store() {
+        Ok(store) => store,
+        Err(error) => return response::<Value>(false, Some(error), None),
+    };
+    let Some(index) = store.subscriptions.iter().position(|item| item.id == id && item.manual) else {
+        return response::<Value>(false, Some("Локальная группа не найдена".into()), None);
+    };
+    let mut nodes = match std::fs::read(cache_path(&id))
+        .and_then(|bytes| parse_cached_outbounds(&bytes).map_err(std::io::Error::other))
+    {
+        Ok(nodes) => nodes,
+        Err(error) => return response::<Value>(false, Some(format!("Ошибка чтения серверов: {error}")), None),
+    };
+    let previous_len = nodes.len();
+    nodes.retain(|node| node.get("tag").and_then(Value::as_str) != Some(tag.as_str()));
+    if nodes.len() == previous_len {
+        return response::<Value>(false, Some("Сервер не найден".into()), None);
+    }
+    let bytes = match serde_json::to_vec_pretty(&json!({ "outbounds": nodes })) {
+        Ok(bytes) => bytes,
+        Err(error) => return response::<Value>(false, Some(error.to_string()), None),
+    };
+    if let Err(error) = atomic_write(&cache_path(&id), &bytes) {
+        return response::<Value>(false, Some(error), None);
+    }
+    store.subscriptions[index].node_count = nodes.len();
+    store.subscriptions[index].disabled_nodes.remove(&tag);
+    store.subscriptions[index].node_targets.remove(&tag);
+    if let Err(error) = save_store(&store).and_then(|_| rebuild_generated(&store)) {
+        return response::<Value>(false, Some(error), None);
+    }
+    if let Err(error) = restart_xray(&state).await {
+        return response::<Value>(false, Some(error), None);
+    }
+    let routing_targets = discover_routing_targets(&store);
+    response(
+        true,
+        None,
+        Some(json!({ "subscriptions": store.subscriptions, "targets": routing_targets })),
+    )
+}
+
+pub async fn post_subscription(State(state): State<AppState>, Json(mut sub): Json<XraySubscription>) -> Response {
+    sub.source_file = None;
+    if let Err(e) = validate_subscription(&mut sub) {
+        return response::<Value>(false, Some(e), None);
+    }
+    let _guard = state.app_config_lock.lock().await;
+    let mut store = match load_store() {
+        Ok(v) => v,
+        Err(e) => return response::<Value>(false, Some(e), None),
+    };
+    if store.subscriptions.iter().any(|item| item.name == sub.name) {
+        return response::<Value>(false, Some("Подписка с таким названием уже существует".into()), None);
+    }
+    sub.id = Uuid::new_v4().to_string();
+    sub.last_updated = None;
+    sub.last_error = None;
+    sub.node_count = 0;
+    store.subscriptions.push(sub.clone());
+    if let Err(e) = save_store(&store) {
+        return response::<Value>(false, Some(e), None);
+    }
+    drop(_guard);
+    match refresh_selected(&state, Some(&sub.id)).await {
+        Ok(_) => get_subscriptions().await,
+        Err(e) => response::<Value>(false, Some(e), None),
+    }
+}
+
+pub async fn patch_subscription(State(state): State<AppState>, Json(mut sub): Json<XraySubscription>) -> Response {
+    let _guard = state.app_config_lock.lock().await;
+    let mut store = match load_store() {
+        Ok(v) => v,
+        Err(e) => return response::<Value>(false, Some(e), None),
+    };
+    if store
+        .subscriptions
+        .iter()
+        .any(|item| item.id != sub.id && item.name == sub.name)
+    {
+        return response::<Value>(false, Some("Подписка с таким названием уже существует".into()), None);
+    }
+    let Some(index) = store.subscriptions.iter().position(|item| item.id == sub.id) else {
+        return response::<Value>(false, Some("Подписка не найдена".into()), None);
+    };
+    sub.source_file = store.subscriptions[index].source_file.clone();
+    if !sub.url.trim().is_empty() {
+        sub.source_file = None;
+    }
+    if let Err(e) = validate_subscription(&mut sub) {
+        return response::<Value>(false, Some(e), None);
+    }
+    sub.last_updated = store.subscriptions[index].last_updated;
+    sub.last_error = store.subscriptions[index].last_error.clone();
+    sub.node_count = store.subscriptions[index].node_count;
+    store.subscriptions[index] = sub;
+    if let Err(e) = save_store(&store).and_then(|_| rebuild_generated(&store)) {
+        return response::<Value>(false, Some(e), None);
+    }
+    if let Err(e) = restart_xray(&state).await {
+        return response::<Value>(false, Some(e), None);
+    }
+    get_subscriptions().await
+}
+
+pub async fn delete_subscription(State(state): State<AppState>, Query(query): Query<SubscriptionQuery>) -> Response {
+    let Some(id) = query.id else {
+        return response::<Value>(false, Some("Не указан id".into()), None);
+    };
+    let _guard = state.app_config_lock.lock().await;
+    let mut store = match load_store() {
+        Ok(v) => v,
+        Err(e) => return response::<Value>(false, Some(e), None),
+    };
+    if let Some(path) = store
+        .subscriptions
+        .iter()
+        .find(|item| item.id == id)
+        .and_then(|item| item.source_file.clone())
+    {
+        store.ignored_legacy_files.insert(path);
+    }
+    store.subscriptions.retain(|item| item.id != id);
+    let _ = std::fs::remove_file(cache_path(&id));
+    if let Err(e) = save_store(&store).and_then(|_| rebuild_generated(&store)) {
+        return response::<Value>(false, Some(e), None);
+    }
+    let _ = restart_xray(&state).await;
+    get_subscriptions().await
+}
+
+pub async fn put_refresh(State(state): State<AppState>, Json(req): Json<RefreshRequest>) -> Response {
+    match refresh_selected(&state, req.id.as_deref()).await {
+        Ok(count) => response(
+            true,
+            None,
+            Some(json!({ "updated": count, "subscriptions": load_store().unwrap_or_default().subscriptions })),
+        ),
+        Err(e) => response::<Value>(false, Some(e), None),
+    }
+}
+
+fn cache_path(id: &str) -> PathBuf {
+    Path::new(CACHE_DIR).join(format!("{id}.json"))
+}
+
+fn archive_legacy_source(sub: &mut XraySubscription) -> Result<(), String> {
+    let Some(source) = sub.source_file.as_deref() else {
+        return Ok(());
+    };
+    let source = Path::new(source);
+    if !source.starts_with(XRAY_CONFIG_DIR) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(CACHE_DIR).map_err(|e| e.to_string())?;
+    let archive = Path::new(CACHE_DIR).join(format!("legacy-source-{}.json", sub.id));
+    if archive.exists() {
+        std::fs::remove_file(source).map_err(|e| format!("Не удалось убрать исходный файл: {e}"))?;
+    } else {
+        std::fs::rename(source, &archive).map_err(|e| format!("Не удалось перенести исходный файл: {e}"))?;
+    }
+    sub.source_file = Some(archive.to_string_lossy().into_owned());
+    Ok(())
+}
+
+pub(crate) async fn refresh_selected(state: &AppState, selected_id: Option<&str>) -> Result<usize, String> {
+    let _guard = state.app_config_lock.lock().await;
+    let mut store = load_store()?;
+    let mut updated = 0;
+    let mut errors = Vec::new();
+    for sub in &mut store.subscriptions {
+        if !sub.enabled || sub.manual || selected_id.is_some_and(|id| id != sub.id) {
+            continue;
+        }
+        match fetch_subscription(state, sub).await {
+            Ok(outbounds) => {
+                let bytes = serde_json::to_vec_pretty(&json!({ "outbounds": outbounds })).map_err(|e| e.to_string())?;
+                atomic_write(&cache_path(&sub.id), &bytes)?;
+                archive_legacy_source(sub)?;
+                sub.node_count = outbounds.len();
+                sub.last_updated = Some(now());
+                sub.last_error = None;
+                updated += 1;
+            }
+            Err(e) => {
+                sub.last_error = Some(e.clone());
+                errors.push(format!("{}: {}", sub.name, e));
+            }
+        }
+    }
+    save_store(&store)?;
+    rebuild_generated(&store)?;
+    if updated > 0 {
+        restart_xray(state).await?;
+    }
+    if updated == 0 && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    Ok(updated)
+}
+
+pub(crate) fn telegram_catalog() -> Result<Value, String> {
+    let store = load_store()?;
+    let subscriptions = store
+        .subscriptions
+        .iter()
+        .map(|subscription| {
+            json!({
+                "id": subscription.id,
+                "name": subscription.name,
+                "enabled": subscription.enabled,
+                "nodeCount": subscription.node_count,
+                "lastError": subscription.last_error,
+            })
+        })
+        .collect::<Vec<_>>();
+    let servers = routing_destinations()?;
+    Ok(json!({ "subscriptions": subscriptions, "servers": servers }))
+}
+
+fn rebuild_generated(store: &SubscriptionStore) -> Result<(), String> {
+    let mut all = Vec::new();
+    let mut used_tags = HashSet::new();
+    for subscription in store.subscriptions.iter().filter(|subscription| subscription.enabled) {
+        let path = cache_path(&subscription.id);
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let value: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(items) = value.get("outbounds").and_then(Value::as_array) {
+            all.extend(apply_routing_assignments(subscription, items, &mut used_tags));
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&json!({ "outbounds": all })).map_err(|e| e.to_string())?;
+    atomic_write(Path::new(GENERATED_PATH), &bytes)
+}
+
+/// The routing editor consumes the exact emitted outbound tags, rather than
+/// guessing them from subscription names. This keeps destinations stable when
+/// a subscription has a custom prefix or per-node routing assignments.
+pub fn routing_destinations() -> Result<Vec<RoutingDestination>, String> {
+    Ok(routing_outbounds()?.into_iter().map(|item| item.destination).collect())
+}
+
+/// Returns the exact emitted outbound objects together with their user-facing
+/// destination metadata. Route probes use this instead of accepting arbitrary
+/// outbound JSON from the browser.
+pub(crate) fn routing_outbounds() -> Result<Vec<RoutingOutbound>, String> {
+    let store = load_store()?;
+    let mut used_tags = HashSet::new();
+    let mut outbounds = Vec::new();
+    for subscription in store.subscriptions.iter().filter(|subscription| subscription.enabled) {
+        let path = cache_path(&subscription.id);
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let nodes = parse_cached_outbounds(&bytes)?;
+        for (node, health_tag) in apply_routing_assignments_with_source(subscription, &nodes, &mut used_tags) {
+            let server_tag = node.get("tag").and_then(Value::as_str).unwrap_or_default().to_string();
+            if server_tag.is_empty() {
+                continue;
+            }
+            outbounds.push(RoutingOutbound {
+                destination: RoutingDestination {
+                    subscription_id: subscription.id.clone(),
+                    subscription_name: subscription.name.clone(),
+                    server_name: server_tag.rsplit(" · ").next().unwrap_or(&server_tag).to_string(),
+                    server_tag,
+                    health_tag,
+                },
+                outbound: node,
+            });
+        }
+    }
+    Ok(outbounds)
+}
+
+fn apply_routing_assignments(
+    subscription: &XraySubscription, nodes: &[Value], used_tags: &mut HashSet<String>,
+) -> Vec<Value> {
+    apply_routing_assignments_with_source(subscription, nodes, used_tags)
+        .into_iter()
+        .map(|(node, _)| node)
+        .collect()
+}
+
+fn apply_routing_assignments_with_source(
+    subscription: &XraySubscription, nodes: &[Value], used_tags: &mut HashSet<String>,
+) -> Vec<(Value, String)> {
+    let mut result = Vec::new();
+    for node in nodes {
+        let original_tag = node.get("tag").and_then(Value::as_str).unwrap_or("PROXY");
+        if subscription.disabled_nodes.contains(original_tag) {
+            continue;
+        }
+        let targets = subscription
+            .node_targets
+            .get(original_tag)
+            .unwrap_or(&subscription.targets);
+        if targets.is_empty() {
+            let mut node = node.clone();
+            set_unique_tag(&mut node, original_tag, used_tags);
+            result.push((node, original_tag.to_string()));
+            continue;
+        }
+        for target in targets {
+            let mut node = node.clone();
+            set_unique_tag(&mut node, &format!("{target} · {original_tag}"), used_tags);
+            result.push((node, original_tag.to_string()));
+        }
+    }
+    result
+}
+
+fn set_unique_tag(node: &mut Value, requested: &str, used_tags: &mut HashSet<String>) {
+    let mut tag = requested.to_string();
+    let mut suffix = 2;
+    while !used_tags.insert(tag.clone()) {
+        tag = format!("{requested} ({suffix})");
+        suffix += 1;
+    }
+    if let Some(object) = node.as_object_mut() {
+        object.insert("tag".into(), Value::String(tag));
+    }
+}
+
+async fn fetch_subscription(state: &AppState, sub: &XraySubscription) -> Result<Vec<Value>, String> {
+    if let Some(path) = &sub.source_file {
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|e| format!("Ошибка чтения {path}: {e}"))?;
+        return parse_subscription(&bytes, sub);
+    }
+    let mut request = state.http_client.get(&sub.url).header("User-Agent", &sub.user_agent);
+    for (name, value) in &sub.headers {
+        request = request.header(name, value);
+    }
+    let response = request.send().await.map_err(|e| format!("Ошибка загрузки: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len as usize > MAX_BODY_BYTES)
+    {
+        return Err("Ответ подписки слишком большой".into());
+    }
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_BODY_BYTES {
+        return Err("Ответ подписки слишком большой".into());
+    }
+    parse_subscription(&bytes, sub)
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let compact: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    for engine in [
+        &base64::engine::general_purpose::STANDARD,
+        &base64::engine::general_purpose::STANDARD_NO_PAD,
+        &base64::engine::general_purpose::URL_SAFE,
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ] {
+        if let Ok(bytes) = engine.decode(&compact) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn parse_subscription(bytes: &[u8], sub: &XraySubscription) -> Result<Vec<Value>, String> {
+    let raw = String::from_utf8_lossy(bytes)
+        .trim()
+        .trim_start_matches('\u{feff}')
+        .to_string();
+    if raw.is_empty() {
+        return Err("Подписка вернула пустой ответ".into());
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(&raw)
+        && let Some(items) = value.get("outbounds").and_then(Value::as_array)
+    {
+        return finalize_nodes(items.clone(), sub);
+    }
+    let decoded = decode_base64(&raw)
+        .and_then(|v| String::from_utf8(v).ok())
+        .filter(|text| text.contains("://"))
+        .unwrap_or(raw);
+    let mut nodes = Vec::new();
+    let mut failures = Vec::new();
+    for line in decoded
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        match parse_uri(line) {
+            Ok(node) => nodes.push(node),
+            Err(e) => failures.push(e),
+        }
+    }
+    if nodes.is_empty() {
+        return Err(failures
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "Поддерживаемые узлы не найдены".into()));
+    }
+    finalize_nodes(nodes, sub)
+}
+
+fn finalize_nodes(nodes: Vec<Value>, sub: &XraySubscription) -> Result<Vec<Value>, String> {
+    let include = if sub.include.trim().is_empty() {
+        None
+    } else {
+        Some(regex_lite::Regex::new(&sub.include).map_err(|e| format!("include: {e}"))?)
+    };
+    let exclude = if sub.exclude.trim().is_empty() {
+        None
+    } else {
+        Some(regex_lite::Regex::new(&sub.exclude).map_err(|e| format!("exclude: {e}"))?)
+    };
+    let prefix = if sub.tag_prefix.is_empty() {
+        format!("{} · ", sub.name)
+    } else {
+        sub.tag_prefix.clone()
+    };
+    let mut used = HashSet::new();
+    let mut result = Vec::new();
+    for (index, mut node) in nodes.into_iter().enumerate() {
+        let old = node.get("tag").and_then(Value::as_str).unwrap_or("PROXY");
+        if include.as_ref().is_some_and(|re| !re.is_match(old)) || exclude.as_ref().is_some_and(|re| re.is_match(old)) {
+            continue;
+        }
+        let base = format!("{prefix}{old}");
+        let mut tag = base.clone();
+        let mut suffix = 2;
+        while !used.insert(tag.clone()) {
+            tag = format!("{base} ({suffix})");
+            suffix += 1;
+        }
+        if let Some(obj) = node.as_object_mut() {
+            obj.insert(
+                "tag".into(),
+                Value::String(if tag.trim().is_empty() {
+                    format!("{}-{}", sub.name, index + 1)
+                } else {
+                    tag
+                }),
+            );
+        }
+        result.push(node);
+    }
+    if result.is_empty() {
+        return Err("После фильтрации не осталось узлов".into());
+    }
+    Ok(result)
+}
+
+fn query(url: &Url, name: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+}
+
+fn node_tag(url: &Url) -> String {
+    url.fragment()
+        .map(|value| urlencoding::decode(value).map_or_else(|_| value.to_string(), |decoded| decoded.into_owned()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "PROXY".into())
+}
+
+fn stream_settings(url: &Url) -> Value {
+    let network = query(url, "type").unwrap_or_else(|| "tcp".into());
+    let security = query(url, "security").unwrap_or_else(|| "none".into());
+    let mut stream = json!({ "network": network, "security": security, "sockopt": { "mark": 255 } });
+    if security == "tls" {
+        stream["tlsSettings"] = json!({
+            "serverName": query(url, "sni").unwrap_or_else(|| url.host_str().unwrap_or_default().into()),
+            "fingerprint": query(url, "fp").unwrap_or_else(|| "chrome".into()),
+            "alpn": query(url, "alpn").map(|v| v.split(',').map(str::to_string).collect::<Vec<_>>())
+        });
+    } else if security == "reality" {
+        stream["realitySettings"] = json!({
+            "serverName": query(url, "sni").unwrap_or_else(|| url.host_str().unwrap_or_default().into()),
+            "fingerprint": query(url, "fp").unwrap_or_else(|| "chrome".into()),
+            "publicKey": query(url, "pbk").unwrap_or_default(),
+            "shortId": query(url, "sid").unwrap_or_default(),
+            "spiderX": query(url, "spx").unwrap_or_default()
+        });
+    }
+    match network.as_str() {
+        "ws" => {
+            stream["wsSettings"] = json!({ "path": query(url, "path").unwrap_or_else(|| "/".into()), "host": query(url, "host").unwrap_or_default() })
+        }
+        "grpc" => {
+            stream["grpcSettings"] = json!({ "serviceName": query(url, "serviceName").unwrap_or_default(), "multiMode": query(url, "mode").as_deref() == Some("multi") })
+        }
+        "xhttp" | "splithttp" => {
+            stream["xhttpSettings"] = json!({ "path": query(url, "path").unwrap_or_else(|| "/".into()), "host": query(url, "host").unwrap_or_default(), "mode": query(url, "mode").unwrap_or_else(|| "auto".into()) })
+        }
+        "httpupgrade" => {
+            stream["httpupgradeSettings"] = json!({ "path": query(url, "path").unwrap_or_else(|| "/".into()), "host": query(url, "host").unwrap_or_default() })
+        }
+        "kcp" => {
+            stream["kcpSettings"] = json!({ "seed": query(url, "seed").unwrap_or_default(), "header": { "type": query(url, "headerType").unwrap_or_else(|| "none".into()) } })
+        }
+        _ => {}
+    }
+    stream
+}
+
+fn parse_uri(input: &str) -> Result<Value, String> {
+    let scheme = input.split(':').next().unwrap_or_default().to_ascii_lowercase();
+    match scheme.as_str() {
+        "vmess" => parse_vmess(input),
+        "ss" => parse_ss(input),
+        "vless" | "trojan" | "hysteria2" | "hy2" => parse_url_node(input, &scheme),
+        _ => Err(format!("Неподдерживаемая схема: {scheme}")),
+    }
+}
+
+fn parse_url_node(input: &str, scheme: &str) -> Result<Value, String> {
+    let url = Url::parse(input).map_err(|e| format!("{scheme}: {e}"))?;
+    let address = url.host_str().ok_or("Не указан адрес")?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let user = url.username();
+    if scheme == "vless" {
+        return Ok(json!({
+            "tag": node_tag(&url), "protocol": "vless",
+            "settings": { "address": address, "port": port, "id": user, "encryption": query(&url, "encryption").unwrap_or_else(|| "none".into()), "flow": query(&url, "flow") },
+            "streamSettings": stream_settings(&url)
+        }));
+    }
+    if scheme == "trojan" {
+        return Ok(json!({
+            "tag": node_tag(&url), "protocol": "trojan",
+            "settings": { "address": address, "port": port, "password": user },
+            "streamSettings": stream_settings(&url)
+        }));
+    }
+    let mut stream = stream_settings(&url);
+    stream["security"] = Value::String("tls".into());
+    Ok(json!({
+        "tag": node_tag(&url), "protocol": "hysteria",
+        "settings": { "address": address, "port": port, "version": 2 },
+        "streamSettings": { "network": "hysteria", "security": "tls", "tlsSettings": { "serverName": query(&url, "sni").unwrap_or_else(|| address.into()), "allowInsecure": query(&url, "insecure").as_deref() == Some("1") }, "hysteriaSettings": { "auth": user, "version": 2 }, "sockopt": { "mark": 255 } }
+    }))
+}
+
+fn parse_vmess(input: &str) -> Result<Value, String> {
+    let data = decode_base64(input.trim_start_matches("vmess://")).ok_or("Некорректный VMess Base64")?;
+    let value: Value = serde_json::from_slice(&data).map_err(|e| format!("VMess JSON: {e}"))?;
+    let address = value.get("add").and_then(Value::as_str).ok_or("VMess: нет add")?;
+    let port = value
+        .get("port")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .unwrap_or(443);
+    let id = value.get("id").and_then(Value::as_str).ok_or("VMess: нет id")?;
+    let net = value.get("net").and_then(Value::as_str).unwrap_or("tcp");
+    let security = value
+        .get("tls")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+    let mut url = Url::parse(&format!("vmess://{id}@{address}:{port}")).map_err(|e| e.to_string())?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("type", net).append_pair("security", security);
+        for (src, dst) in [
+            ("sni", "sni"),
+            ("host", "host"),
+            ("path", "path"),
+            ("fp", "fp"),
+            ("type", "headerType"),
+        ] {
+            if let Some(v) = value.get(src).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                q.append_pair(dst, v);
+            }
+        }
+    }
+    Ok(json!({
+        "tag": value.get("ps").and_then(Value::as_str).unwrap_or("PROXY"), "protocol": "vmess",
+        "settings": { "address": address, "port": port, "id": id, "alterId": value.get("aid").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(0), "security": value.get("scy").and_then(Value::as_str).unwrap_or("auto") },
+        "streamSettings": stream_settings(&url)
+    }))
+}
+
+fn parse_ss(input: &str) -> Result<Value, String> {
+    let rest = input.trim_start_matches("ss://");
+    let (head, fragment) = rest.split_once('#').unwrap_or((rest, "PROXY"));
+    let head = head.split('?').next().unwrap_or(head);
+    let decoded = if head.contains('@') {
+        head.to_string()
+    } else {
+        String::from_utf8(decode_base64(head).ok_or("Некорректный SS Base64")?).map_err(|_| "SS не UTF-8")?
+    };
+    let (userinfo, server) = decoded.rsplit_once('@').ok_or("SS: нет @")?;
+    let userinfo = if userinfo.contains(':') {
+        userinfo.to_string()
+    } else {
+        String::from_utf8(decode_base64(userinfo).ok_or("SS userinfo Base64")?).map_err(|_| "SS userinfo не UTF-8")?
+    };
+    let (method, password) = userinfo.split_once(':').ok_or("SS: нет метода/пароля")?;
+    let (address, port) = server.rsplit_once(':').ok_or("SS: нет порта")?;
+    let port: u16 = port.parse().map_err(|_| "SS: неверный порт")?;
+    Ok(
+        json!({ "tag": urlencoding::decode(fragment).unwrap_or_default(), "protocol": "shadowsocks", "settings": { "address": address.trim_matches(['[', ']']), "port": port, "method": method, "password": password }, "streamSettings": { "sockopt": { "mark": 255 } } }),
+    )
+}
+
+async fn restart_xray(state: &AppState) -> Result<(), String> {
+    if state.core.read().unwrap().name != "xray" {
+        return Ok(());
+    }
+    let Some(init) = state.init_file.read().unwrap().clone() else {
+        return Ok(());
+    };
+    let status = Command::new(init)
+        .arg("restart")
+        .status()
+        .await
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("XKeen restart: {status}"))
+    }
+}
+
+pub fn spawn_scheduler(state: AppState) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        loop {
+            let due = load_store()
+                .map(|store| {
+                    let current = now();
+                    store.subscriptions.into_iter().any(|sub| {
+                        sub.enabled
+                            && !sub.manual
+                            && (sub.update_on_startup && sub.last_updated.is_none()
+                                || sub.last_updated.is_some_and(|last| {
+                                    current.saturating_sub(last) >= u64::from(sub.interval_minutes) * 60
+                                }))
+                    })
+                })
+                .unwrap_or(false);
+            if due && let Err(e) = refresh_due(&state).await {
+                log("WARN", format!("Обновление Xray-подписок: {e}"));
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+}
+
+async fn refresh_due(state: &AppState) -> Result<usize, String> {
+    let current = now();
+    let ids: Vec<String> = load_store()?
+        .subscriptions
+        .into_iter()
+        .filter(|sub| {
+            sub.enabled
+                && !sub.manual
+                && (sub.last_updated.is_none()
+                    || sub
+                        .last_updated
+                        .is_some_and(|last| current.saturating_sub(last) >= u64::from(sub.interval_minutes) * 60))
+        })
+        .map(|sub| sub.id)
+        .collect();
+    let mut count = 0;
+    for id in ids {
+        count += refresh_selected(state, Some(&id)).await?;
+    }
+    Ok(count)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-    static PREVIEW_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    #[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-    #[tokio::test]
-    async fn cached_preview_is_bound_to_the_download_profile() {
-        let _test_guard = PREVIEW_TEST_LOCK.lock().await;
-        let url = "https://example.test/sub";
-        let headers = "x-hwid: fixture";
-        let response = json!({"nodes": [{"tag": "fixture"}]});
-        let preview = remember_preview(url, headers, response.clone()).await.unwrap();
-        let id = preview["preview_revision"].as_str().unwrap();
-        assert_eq!(load_preview(id, url, headers).await.unwrap(), response);
-        assert!(load_preview(id, url, "x-hwid: different").await.is_err());
-        assert!(load_preview(id, "https://example.test/other", headers).await.is_err());
-        PREVIEW.lock().await.front_mut().unwrap().expires = tokio::time::Instant::now();
-        assert!(load_preview(id, url, headers).await.is_err());
-        assert!(PREVIEW.lock().await.iter().all(|entry| entry.id != id));
+    fn sub() -> XraySubscription {
+        XraySubscription {
+            name: "main".into(),
+            ..Default::default()
+        }
     }
 
-    #[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-    #[tokio::test]
-    async fn concurrent_tabs_keep_their_own_preview_revisions() {
-        let _test_guard = PREVIEW_TEST_LOCK.lock().await;
-        let first = remember_preview(
-            "https://example.test/first",
-            "User-Agent: first",
-            json!({"nodes":[{"tag":"first"}]}),
+    #[test]
+    fn validates_imported_file_without_remote_url() {
+        let mut subscription = sub();
+        subscription.source_file = Some("/opt/etc/xray/configs/05_subscription.json".into());
+        assert!(validate_subscription(&mut subscription).is_ok());
+        subscription.source_file = None;
+        assert!(validate_subscription(&mut subscription).is_err());
+    }
+
+    #[test]
+    fn validates_manual_collection_without_remote_url() {
+        let mut subscription = sub();
+        subscription.manual = true;
+        assert!(validate_subscription(&mut subscription).is_ok());
+    }
+
+    #[test]
+    fn appends_manual_nodes_with_stable_unique_tags() {
+        let mut existing = vec![json!({"tag":"Ручные серверы · NL","protocol":"vless"})];
+        let added = vec![
+            json!({"tag":"Ручные серверы · NL","protocol":"vless"}),
+            json!({"tag":"Ручные серверы · DE","protocol":"trojan"}),
+        ];
+        let tags = append_nodes_with_unique_tags(&mut existing, added);
+        assert_eq!(tags, vec!["Ручные серверы · NL (2)", "Ручные серверы · DE"]);
+        assert_eq!(existing.len(), 3);
+    }
+
+    #[test]
+    fn imports_existing_subscription_config_file() {
+        let directory = std::env::temp_dir().join(format!("xkeen-ui-subscription-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("05_subscription.json");
+        std::fs::write(
+            &path,
+            br#"{"outbounds":[{"tag":"NL","protocol":"vless","settings":{}}]}"#,
         )
-        .await
         .unwrap();
-        let second = remember_preview(
-            "https://example.test/second",
-            "User-Agent: second",
-            json!({"nodes":[{"tag":"second"}]}),
+        let subscription = legacy_subscription_from_path(&path).unwrap();
+        assert_eq!(subscription.name, "05 subscription");
+        assert_eq!(subscription.node_count, 1);
+        assert_eq!(subscription.source_file.as_deref(), path.to_str());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn parses_base64_vless_subscription() {
+        let body = base64::engine::general_purpose::STANDARD
+            .encode("vless://id@example.com:443?security=reality&sni=example.com&pbk=key&sid=ab#NL\n");
+        let nodes = parse_subscription(body.as_bytes(), &sub()).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["tag"], "main · NL");
+        assert_eq!(nodes[0]["protocol"], "vless");
+    }
+
+    #[test]
+    fn decodes_percent_encoded_node_name() {
+        let nodes = parse_subscription(
+            "vless://id@example.com:443?security=tls#%F0%9F%87%B3%F0%9F%87%B1%20Netherlands".as_bytes(),
+            &sub(),
         )
-        .await
         .unwrap();
-
-        assert_eq!(
-            load_preview(
-                first["preview_revision"].as_str().unwrap(),
-                "https://example.test/first",
-                "User-Agent: first"
-            )
-            .await
-            .unwrap()["nodes"][0]["tag"],
-            "first"
-        );
-        assert_eq!(
-            load_preview(
-                second["preview_revision"].as_str().unwrap(),
-                "https://example.test/second",
-                "User-Agent: second"
-            )
-            .await
-            .unwrap()["nodes"][0]["tag"],
-            "second"
-        );
-    }
-
-    #[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-    #[tokio::test]
-    async fn preview_cache_evicts_old_entries_at_its_bound() {
-        let _test_guard = PREVIEW_TEST_LOCK.lock().await;
-        let mut revisions = Vec::new();
-        for index in 0..=MAX_PREVIEW_ENTRIES {
-            let url = format!("https://example.test/{index}");
-            let response = remember_preview(&url, "", json!({"nodes":[{"tag":index}]}))
-                .await
-                .unwrap();
-            revisions.push((url, response["preview_revision"].as_str().unwrap().to_owned()));
-        }
-
-        let cached = PREVIEW.lock().await;
-        assert_eq!(cached.len(), MAX_PREVIEW_ENTRIES);
-        assert!(!cached.iter().any(|preview| preview.id == revisions[0].1));
-        assert!(cached.iter().any(|preview| preview.id == revisions.last().unwrap().1));
+        assert_eq!(nodes[0]["tag"], "main · 🇳🇱 Netherlands");
     }
 
     #[test]
-    fn public_address_rejects_reserved_ipv4_and_accepts_public_addresses() {
-        for address in ["127.0.0.1", "10.0.0.1", "169.254.1.1", "192.0.0.8", "192.88.99.1", "224.0.0.1"] {
-            assert!(!public_address(address.parse().unwrap()), "{address}");
-        }
-        for address in ["8.8.8.8", "2606:4700:4700::1111"] {
-            assert!(public_address(address.parse().unwrap()), "{address}");
-        }
-        assert!(!public_address("::ffff:8.8.8.8".parse().unwrap()));
-    }
-
-    #[test]
-    fn custom_headers_are_only_sent_to_initial_origin() {
-        let initial = Url::parse("https://provider.example/start").unwrap();
-        let headers =
-            parse_request_headers("Authorization: fixture\nCookie: demo=1\nx-hwid: fixture\nx-custom: fixture")
-                .unwrap();
-        let client = reqwest::Client::new();
-        for (target, expected) in [
-            ("/next", true),
-            ("https://provider.example:443/next", true),
-            ("https://provider.example:8443/next", false),
-            ("https://other.example/next", false),
-            ("http://provider.example/next", false),
-        ] {
-            let url = initial.join(target).unwrap();
-            let request = add_origin_headers(client.get(url.clone()), &initial, &url, &headers)
-                .build()
-                .unwrap();
-            for name in headers.keys() {
-                assert_eq!(request.headers().contains_key(name), expected, "{target}: {name}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn subscription_client_uses_xkeen_ui_as_the_default_user_agent() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                assert!(request.len() < 8192);
-                request.push(stream.read_u8().await.unwrap());
-            }
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                .await
-                .unwrap();
-            String::from_utf8(request).unwrap().to_ascii_lowercase()
-        });
-
-        subscription_client(Arc::new(Jar::default()))
-            .build()
-            .unwrap()
-            .get(format!("http://{address}/"))
-            .send()
-            .await
-            .unwrap();
-
-        assert!(server.await.unwrap().contains("user-agent: xkeen-ui\r\n"));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires a temporary TLS certificate for provider.example and other.example"]
-    async fn cross_origin_https_redirect_strips_custom_headers() {
-        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-        use tokio_rustls::TlsAcceptor;
-
-        let cert = std::fs::read(std::env::var("XKEEN_TEST_TLS_CERT").unwrap()).unwrap();
-        let key = std::fs::read(std::env::var("XKEEN_TEST_TLS_KEY").unwrap()).unwrap();
-        let root = reqwest::Certificate::from_der(&cert).unwrap();
-        let tls = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![CertificateDer::from(cert)], PrivatePkcs8KeyDer::from(key).into())
-            .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(tls));
-        let server = tokio::spawn(async move {
-            for hop in 0..2 {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut stream = acceptor.accept(stream).await.unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    assert!(request.len() < 8192);
-                    request.push(stream.read_u8().await.unwrap());
-                }
-                let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
-                let sensitive = ["authorization:", "cookie:", "x-hwid:", "x-custom:"];
-                assert!(sensitive.iter().all(|header| request.contains(header) == (hop == 0)));
-                if hop == 0 {
-                    let response = format!(
-                        "HTTP/1.1 302 Found\r\nLocation: https://other.example:{}/end\r\nSet-Cookie: fixture=1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        address.port()
-                    );
-                    stream.write_all(response.as_bytes()).await.unwrap();
-                } else {
-                    stream
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                        .await
-                        .unwrap();
-                }
-                stream.shutdown().await.unwrap();
-            }
-        });
-        let url = Url::parse(&format!("https://provider.example:{}/start", address.port())).unwrap();
-        let headers =
-            parse_request_headers("Authorization: fixture\nCookie: demo=1\nx-hwid: fixture\nx-custom: fixture")
-                .unwrap();
-        let fetched = tokio::time::timeout(
-            Duration::from_secs(5),
-            download_with_client(url, headers, Validators::default(), async |host, _, cookies| {
-                subscription_client(cookies)
-                    .add_root_certificate(root.clone())
-                    .resolve(host, address)
-                    .build()
-                    .map_err(|_| error("Не удалось создать тестовый запрос"))
-            }),
+    fn hysteria2_sets_transport_version_for_xray() {
+        let nodes = parse_subscription(
+            "hysteria2://secret@example.com:443?sni=example.com#HY2".as_bytes(),
+            &sub(),
         )
-        .await
-        .unwrap()
         .unwrap();
-        server.await.unwrap();
-        assert_eq!(fetched.content.as_deref(), Some("ok"));
+        assert_eq!(nodes[0]["settings"]["version"], 2);
+        assert_eq!(nodes[0]["streamSettings"]["hysteriaSettings"]["version"], 2);
     }
 
     #[test]
-    fn preview_revision_uses_the_effective_request_headers() {
-        let revision = |headers| subscription_revision("https://example.test/sub", headers, &Value::Null);
+    fn reads_outbounds_from_subscription_cache() {
+        let nodes = parse_cached_outbounds(br#"{"outbounds":[{"tag":"one","protocol":"vless"}]}"#).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["tag"], "one");
+    }
+
+    #[test]
+    fn parses_vmess_and_filters() {
+        let vmess = json!({"v":"2","ps":"DE","add":"host","port":"443","id":"uuid","aid":"0","net":"ws","tls":"tls","host":"host","path":"/ws"});
+        let line = format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(vmess.to_string())
+        );
+        let mut subscription = sub();
+        subscription.include = "DE".into();
+        assert_eq!(parse_subscription(line.as_bytes(), &subscription).unwrap().len(), 1);
+        subscription.exclude = "DE".into();
+        assert!(parse_subscription(line.as_bytes(), &subscription).is_err());
+    }
+
+    #[test]
+    fn preserves_json_outbounds() {
+        let body = br#"{"outbounds":[{"tag":"custom","protocol":"freedom"}]}"#;
+        let nodes = parse_subscription(body, &sub()).unwrap();
+        assert_eq!(nodes[0]["tag"], "main · custom");
+    }
+
+    #[test]
+    fn assigns_subscription_nodes_to_multiple_routing_targets() {
+        let mut subscription = sub();
+        subscription.targets = vec!["games".into(), "video".into()];
+        let nodes = vec![json!({"tag":"main · NL","protocol":"vless"})];
+        let generated = apply_routing_assignments(&subscription, &nodes, &mut HashSet::new());
+        assert_eq!(generated.len(), 2);
+        assert_eq!(generated[0]["tag"], "games · main · NL");
+        assert_eq!(generated[1]["tag"], "video · main · NL");
+    }
+
+    #[test]
+    fn node_assignment_overrides_subscription_and_disabled_node_is_omitted() {
+        let mut subscription = sub();
+        subscription.targets = vec!["default".into()];
+        subscription
+            .node_targets
+            .insert("main · NL".into(), vec!["xbox".into(), "streaming".into()]);
+        subscription.disabled_nodes.insert("main · DE".into());
+        let nodes = vec![
+            json!({"tag":"main · NL","protocol":"vless"}),
+            json!({"tag":"main · DE","protocol":"vless"}),
+        ];
+        let generated = apply_routing_assignments(&subscription, &nodes, &mut HashSet::new());
+        assert_eq!(generated.len(), 2);
+        assert_eq!(generated[0]["tag"], "xbox · main · NL");
+        assert_eq!(generated[1]["tag"], "streaming · main · NL");
+    }
+
+    #[test]
+    fn target_normalization_is_stable_and_rejects_control_characters() {
         assert_eq!(
-            revision("X-HWID: test"),
-            revision("user-agent: XKeen-UI\nx-hwid : test ")
+            normalize_targets(vec![" games ".into(), "games".into(), "video".into()]).unwrap(),
+            vec!["games", "video"]
         );
-        assert_eq!(
-            revision("User-Agent: custom\nX-HWID: test"),
-            revision("x-hwid:test\nuser-agent:custom")
-        );
-        assert_eq!(
-            revision("User-Agent: first\nuser-agent: second"),
-            revision("User-Agent: second")
-        );
-        assert_ne!(revision("Cookie: token=one"), revision("Cookie: token=two"));
-    }
-
-    #[test]
-    fn preview_revision_is_bound_to_request_profile_and_nodes_not_usage() {
-        let response = json!({
-            "nodes":[{"tag":"node","protocol":"vless"}],
-            "identities":{"node":"stable-id"},
-            "usage":{"download":10}
-        });
-        let initial = subscription_revision("https://example.test/sub", "User-Agent: test", &response);
-        let mut updated_usage = response.clone();
-        updated_usage["usage"]["download"] = json!(20);
-        assert_eq!(
-            initial,
-            subscription_revision("https://example.test/sub", "User-Agent: test", &updated_usage)
-        );
-        assert_ne!(
-            initial,
-            subscription_revision("https://example.test/other", "User-Agent: test", &response)
-        );
-        assert_ne!(
-            initial,
-            subscription_revision("https://example.test/sub", "User-Agent: other", &response)
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "requires an external HTTPS test service"]
-    async fn conditional_get_and_same_origin_cookie_redirect() {
-        let origin = std::env::var("XKEEN_TEST_HTTP_ORIGIN").expect("HTTPS test origin");
-        let url = Url::parse(&format!("{origin}/etag/xkeen-fixture")).unwrap();
-        let first = download(url.clone(), HeaderMap::new(), Validators::default())
-            .await
-            .unwrap();
-        assert!(first.content.is_some());
-        assert!(first.validators.etag.is_some());
-        let again = download(url, HeaderMap::new(), first.validators).await.unwrap();
-        assert!(again.content.is_none());
-        let url = Url::parse(&format!("{origin}/cookies/set?sample=xkeen-fixture")).unwrap();
-        let cookies = download(url, HeaderMap::new(), Validators::default()).await.unwrap();
-        let document: Value = serde_json::from_str(&cookies.content.unwrap()).unwrap();
-        assert_eq!(document["cookies"]["sample"], "xkeen-fixture");
-
-        let mut headers = HeaderMap::new();
-        headers.insert("x-xkeen-fixture", HeaderValue::from_static("custom-header"));
-        headers.insert("cookie", HeaderValue::from_static("manual=fixture"));
-        let url = Url::parse(&format!("{origin}/headers")).unwrap();
-        let echoed = download(url, headers, Validators::default()).await.unwrap();
-        let document: Value = serde_json::from_str(&echoed.content.unwrap()).unwrap();
-        assert_eq!(document["headers"]["X-Xkeen-Fixture"], "custom-header");
-        assert_eq!(document["headers"]["Cookie"], "manual=fixture");
-
-        let url = Url::parse(&format!("{origin}/headers")).unwrap();
-        let default_ua = download(url.clone(), HeaderMap::new(), Validators::default())
-            .await
-            .unwrap();
-        let document: Value = serde_json::from_str(&default_ua.content.unwrap()).unwrap();
-        assert_eq!(document["headers"]["User-Agent"], "XKeen-UI");
-
-        let mut headers = HeaderMap::new();
-        headers.insert("user-agent", HeaderValue::from_static("fixture-agent/1.0"));
-        headers.insert("x-hwid", HeaderValue::from_static("fixture-device"));
-        let overridden = download(url, headers, Validators::default()).await.unwrap();
-        let document: Value = serde_json::from_str(&overridden.content.unwrap()).unwrap();
-        assert_eq!(document["headers"]["User-Agent"], "fixture-agent/1.0");
-        assert_eq!(document["headers"]["X-Hwid"], "fixture-device");
-
-        let url = Url::parse(&format!("{origin}/gzip")).unwrap();
-        let gzipped = download(url, HeaderMap::new(), Validators::default()).await.unwrap();
-        let document: Value = serde_json::from_str(&gzipped.content.unwrap()).unwrap();
-        assert!(document["gzipped"].as_bool().unwrap_or(false));
-    }
-
-    #[test]
-    fn gzip_honors_decompressed_limit() {
-        use std::io::Write;
-        let compress = |size| {
-            let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            writer.write_all(&vec![b'x'; size]).unwrap();
-            writer.finish().unwrap()
-        };
-        assert_eq!(decompress_gzip(&compress(MAX_BYTES)).unwrap().len(), MAX_BYTES);
-        assert!(decompress_gzip(&compress(MAX_BYTES + 1)).is_err());
-    }
-
-    #[test]
-    fn content_encoding_tokens_are_case_insensitive() {
-        assert!(!content_encoding_is_gzip(None).unwrap());
-        assert!(!content_encoding_is_gzip(Some(" Identity ")).unwrap());
-        assert!(content_encoding_is_gzip(Some("GZip")).unwrap());
-        assert!(content_encoding_is_gzip(Some("br")).is_err());
-    }
-
-    #[test]
-    fn retry_after_accepts_seconds_and_http_dates() {
-        let mut headers = HeaderMap::new();
-        assert_eq!(retry_delay(&headers), 300);
-        headers.insert("retry-after", HeaderValue::from_static("600"));
-        assert_eq!(retry_delay(&headers), 600);
-        let date = (chrono::Utc::now() + chrono::Duration::minutes(10))
-            .format("%a, %d %b %Y %H:%M:%S GMT")
-            .to_string();
-        headers.insert("retry-after", HeaderValue::from_str(&date).unwrap());
-        assert!((598..=600).contains(&retry_delay(&headers)));
-    }
-
-    #[test]
-    fn reads_only_known_numeric_subscription_fields() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "subscription-userinfo",
-            HeaderValue::from_static("upload=0; download=3221225472; total=10737418240; expire=1800000000; secret=123"),
-        );
-        let usage = subscription_usage(&headers);
-        assert_eq!(
-            json!(usage),
-            json!({"upload": 0, "download": 3221225472u64, "total": 10737418240u64, "expire": 1800000000})
-        );
-    }
-
-    #[test]
-    fn ignores_missing_and_malformed_usage() {
-        let mut headers = HeaderMap::new();
-        assert!(subscription_usage(&headers).is_empty());
-        headers.insert(
-            "subscription-userinfo",
-            HeaderValue::from_static("expire=tomorrow; upload=-1; download=invalid"),
-        );
-        assert!(subscription_usage(&headers).is_empty());
+        assert!(normalize_targets(vec!["bad\nselector".into()]).is_err());
     }
 }

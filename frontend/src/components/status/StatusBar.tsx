@@ -1,8 +1,3 @@
-import { Button } from '@/components/ui/button'
-import { ShineBorder } from '@/components/ui/shine-border'
-import { Skeleton } from '@/components/ui/skeleton'
-import { Spinner } from '@/components/ui/spinner'
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -13,41 +8,15 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
-import {
-  IconBox,
-  IconCpu,
-  IconMemory,
-  IconLogout,
-  IconPlayerPlayFilled,
-  IconPlayerStopFilled,
-  IconRefresh,
-  IconSettings,
-  IconAlertCircle,
-} from '@tabler/icons-react'
-import { CoreLogo } from '../ui/core-logo'
+import { Button } from '@/components/ui/button'
+import { Spinner } from '@/components/ui/spinner'
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { IconAlertCircle, IconChevronDown, IconLogout, IconPlayerPlayFilled, IconPlayerStopFilled, IconSettings } from '@tabler/icons-react'
 import { useEffect, useRef, useState } from 'react'
 import { apiCall, capitalize, clashFetch } from '../../lib/api'
 import { saveConfigRevision } from '../../lib/config-history'
-import { ensureDnsEnabled, setDnsEnabled, DEFAULT_DNS_CONFIG } from '../configuration/mihomo/DnsPanel'
-import { syncClashApiPort, getAppState, useAppContext, bumpDnsRefresh, fetchDnsStatus, useDnsStatusStore } from '../../lib/store'
-import { cn } from '../../lib/utils'
-
-type SystemStats = { memoryUsed: number; memoryTotal: number; cpuUsage: number }
-
-function formatMemoryMB(bytes: number) {
-  if (!bytes) return '—'
-  return Math.round(bytes / 1024 / 1024).toString()
-}
-
-function usageColorClass(percent: number) {
-  if (percent >= 90) return 'text-red-500'
-  if (percent >= 70) return 'text-amber-500'
-  return 'text-muted-foreground'
-}
-
-function truncateCoreVersion(version: string) {
-  return version.length > 9 ? `${version.slice(0, 8)}…` : version
-}
+import { bumpDnsRefresh, fetchDnsStatus, getAppState, syncClashApiPort, useAppContext, useDnsStatusStore } from '../../lib/store'
+import { DEFAULT_DNS_CONFIG, ensureDnsEnabled, setDnsEnabled } from '../configuration/mihomo/DnsPanel'
 
 async function applyAutoDns(setupFilter: boolean) {
   const configsResult = await apiCall<{ success: boolean; configs?: { file: string; content: string }[] }>('GET', 'configs')
@@ -78,35 +47,23 @@ export function StatusBar({
   onOpenCoreManage,
   onOpenSettings,
   onRefreshStatus,
-  onOpenUpdate,
   onLogout,
-  className,
 }: {
   onOpenCoreManage: () => void
   onOpenSettings: () => void
   onRefreshStatus: () => void
-  onOpenUpdate: (core: string) => void
   onLogout: () => void
-  className?: string
 }) {
   const { state, dispatch, showToast } = useAppContext({ includeSettings: true })
-  const { serviceStatus, pendingText, currentCore, coreVersions, isConfigsLoading, version, isOutdatedUI, isOutdatedCore, settings } = state
+  const { serviceStatus, pendingText, currentCore, isConfigsLoading, settings } = state
   const authEnabled = settings.authEnabled
 
   const isRunning = serviceStatus === 'running'
   const isPending = serviceStatus === 'pending' || serviceStatus === 'loading'
+  const statusLabel = isPending ? pendingText || 'Проверяем VPN…' : isRunning ? 'VPN работает' : 'VPN выключен'
+  const coreLabel = currentCore === 'xray' ? 'Xray' : capitalize(currentCore)
 
   const [dnsWarningOpen, setDnsWarningOpen] = useState(false)
-  const [systemStats, setSystemStats] = useState<SystemStats | null>(null)
-  const [isMobile, setIsMobile] = useState(() => window.matchMedia('(max-width: 767px)').matches)
-
-  useEffect(() => {
-    const media = window.matchMedia('(max-width: 767px)')
-    const updateViewport = () => setIsMobile(media.matches)
-    media.addEventListener('change', updateViewport)
-    return () => media.removeEventListener('change', updateViewport)
-  }, [])
-
   useEffect(() => {
     if (currentCore === 'mihomo') fetchDnsStatus().catch(() => {})
   }, [currentCore])
@@ -122,28 +79,10 @@ export function StatusBar({
 
   useEffect(() => {
     const interval = setInterval(() => {
-      if (state.serviceStatus !== 'pending') onRefreshStatus()
+      if (!document.hidden && state.serviceStatus !== 'pending') onRefreshStatus()
     }, 3000)
     return () => clearInterval(interval)
   }, [state.serviceStatus, onRefreshStatus])
-
-  useEffect(() => {
-    let mounted = true
-    const refreshSystemStats = async () => {
-      try {
-        const result = await apiCall<{ success: boolean } & SystemStats>('GET', 'system')
-        if (mounted && result.success) setSystemStats(result)
-      } catch {
-        // The status panel remains usable if system statistics are unavailable.
-      }
-    }
-    refreshSystemStats()
-    const interval = setInterval(refreshSystemStats, 3000)
-    return () => {
-      mounted = false
-      clearInterval(interval)
-    }
-  }, [])
 
   function setPending(text: string) {
     dispatch({
@@ -225,271 +164,85 @@ export function StatusBar({
     onRefreshStatus()
   }
 
-  async function restartService() {
-    setPending('Перезапуск...')
-    const result = await apiCall<any>('POST', 'control', { action: 'hardRestart' })
-    showToast(result.success ? 'XKeen перезапущен' : `${result.output || result.error}`, result.success ? 'success' : 'error')
-    dispatch({ type: 'SET_SERVICE_STATUS', status: result.success ? 'running' : 'stopped' })
-    if (result.success) {
-      syncClashApiPort(200)
-    }
-    onRefreshStatus()
-  }
-
-  const statusText =
-    serviceStatus === 'running' ? 'Сервис запущен' : serviceStatus === 'stopped' ? 'Сервис остановлен' : pendingText || 'Загрузка...'
-
-  const statusAccentBorder =
-    settings.statusBarAccentColor === 'status'
-      ? isRunning
-        ? 'border-emerald-500/45'
-        : isPending
-          ? 'border-amber-500/45'
-          : 'border-red-500/45'
-      : 'border-blue-500/45'
-
-  const statusAccentGradient =
-    settings.statusBarAccentColor === 'status'
-      ? isRunning
-        ? 'from-emerald-500/15 via-card to-teal-500/10 shadow-[inset_0_1px_0_0_rgba(52,211,153,0.15)]'
-        : isPending
-          ? 'from-amber-500/15 via-card to-orange-500/10 shadow-[inset_0_1px_0_0_rgba(251,191,36,0.15)]'
-          : 'from-red-500/15 via-card to-rose-500/10 shadow-[inset_0_1px_0_0_rgba(248,113,113,0.15)]'
-      : 'from-blue-500/15 via-card to-cyan-500/10 shadow-[inset_0_1px_0_0_rgba(96,165,250,0.15)]'
-
-  const coreVersion = coreVersions[currentCore]
-
   return (
     <>
-      <TooltipProvider delayDuration={500}>
-        <fieldset
-          data-slot="status-bar"
-          data-style={settings.statusBarStyle}
-          className={cn(
-            'border-border bg-card relative z-40 min-w-0 shrink-0 rounded-xl border px-2.5 pt-1.5 pb-3 max-md:mx-2.5 max-md:mt-1.5 sm:px-4 md:py-3',
-            className
-          )}
-        >
-          <legend className="ml-2.5 px-1 text-sm font-medium md:hidden">Статус</legend>
-          <div className="flex flex-wrap items-center justify-between gap-2 max-md:pt-1 md:flex-row md:flex-nowrap">
-            {/* Статус */}
-            <div className="order-1 flex max-w-full min-w-0 items-center justify-start md:order-1 md:ml-0 md:w-auto md:justify-start">
-              <div
-                data-slot="service-status"
-                data-style={settings.statusBarStyle}
-                className={cn(
-                  'bg-muted/40 flex min-w-0 items-center gap-1.5 rounded-lg border px-2 py-1.5 sm:gap-2 sm:px-3',
-                  settings.statusBarStyle === 'accent' &&
-                    cn('status-accent via-card bg-linear-to-br', statusAccentGradient, statusAccentBorder)
-                )}
-              >
-                <div className="flex flex-col">
-                  <div className="flex items-center gap-1.75 pb-0.5">
-                    <div className="relative size-2.5 shrink-0">
-                      {isRunning && (
-                        <span className="absolute top-1/2 left-1/2 size-2.5 -translate-x-1/2 -translate-y-1/2 animate-ping rounded-full bg-emerald-400 opacity-60" />
-                      )}
-                      <span
-                        className={cn(
-                          'absolute top-1/2 left-1/2 size-1.75 -translate-x-1/2 -translate-y-1/2 rounded-full',
-                          isRunning ? 'bg-emerald-500' : isPending ? 'animate-pulse bg-amber-500' : 'bg-red-500'
-                        )}
-                      />
-                    </div>
-                    <span className="text-foreground/80 text-[11px] font-medium whitespace-nowrap sm:text-xs">{statusText}</span>
-                  </div>
-                  <span className="text-muted-foreground flex items-center gap-1.5 text-[11px] tracking-tight whitespace-nowrap">
-                    <span className="flex items-center gap-1">
-                      <IconMemory
-                        className={cn(
-                          'size-3.25',
-                          usageColorClass(((systemStats?.memoryUsed ?? 0) / (systemStats?.memoryTotal || 1)) * 100)
-                        )}
-                      />
-                      <span className={usageColorClass(((systemStats?.memoryUsed ?? 0) / (systemStats?.memoryTotal || 1)) * 100)}>
-                        {formatMemoryMB(systemStats?.memoryUsed ?? 0)}/{formatMemoryMB(systemStats?.memoryTotal ?? 0)} МБ
-                      </span>
-                    </span>
-                    <span className="bg-border h-3 w-px" />
-                    <span className="flex items-center gap-1">
-                      <IconCpu className={cn('size-3.25', systemStats ? usageColorClass(systemStats.cpuUsage) : '')} />
-                      <span className={systemStats ? usageColorClass(systemStats.cpuUsage) : ''}>
-                        {systemStats ? `${systemStats.cpuUsage.toFixed(0)}%` : '—'}
-                      </span>
-                    </span>
-                  </span>
-                </div>
+      <TooltipProvider delayDuration={400}>
+        <div data-slot="status-bar" className="xkeen-header-actions">
+          <Button
+            variant="outline"
+            className="xkeen-service-summary"
+            data-running={isRunning}
+            data-pending={isPending}
+            onClick={onOpenCoreManage}
+            disabled={isPending || isConfigsLoading}
+            aria-haspopup="dialog"
+            aria-label={`${statusLabel} · ${coreLabel} — выбрать ядро VPN`}
+          >
+            <span className="xkeen-service-dot" aria-hidden="true" />
+            <span className="xkeen-service-copy">
+              <strong>{statusLabel}</strong>
+              <small>{coreLabel}</small>
+            </span>
+            <IconChevronDown data-icon="inline-end" aria-hidden="true" className="text-muted-foreground" />
+          </Button>
 
-                <span className="bg-border h-6 w-px" />
-
-                <div className="flex shrink-0 items-center gap-1">
-                  {isConfigsLoading ? (
-                    <>
-                      <Skeleton className="size-7 rounded-md" />
-                      <Skeleton className="size-7 rounded-md" />
-                    </>
+          {!isConfigsLoading && (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  isRunning ? (
+                    <Button
+                      variant="outline"
+                      size="icon-sm"
+                      className="xkeen-service-control text-destructive hover:text-destructive/80"
+                      onClick={stopService}
+                      disabled={isPending}
+                      aria-label="Остановить VPN"
+                    >
+                      {isPending ? <Spinner className="size-3.5" /> : <IconPlayerStopFilled className="size-3.5" />}
+                    </Button>
                   ) : (
-                    <>
-                      {isRunning && (
-                        <Tooltip>
-                          <TooltipTrigger
-                            render={
-                              <Button variant="outline" size="icon-sm" onClick={restartService} disabled={isPending}>
-                                {isPending ? <Spinner className="text-muted-foreground size-3.5" /> : <IconRefresh className="size-4" />}
-                              </Button>
-                            }
-                          />
-                          <TooltipContent>Перезапустить</TooltipContent>
-                        </Tooltip>
-                      )}
-                      {!isRunning && (
-                        <Tooltip>
-                          <TooltipTrigger
-                            render={
-                              <Button
-                                variant="outline"
-                                size="icon-sm"
-                                className="text-emerald-500 hover:border-emerald-500/50 hover:text-emerald-400"
-                                onClick={startService}
-                                disabled={isPending}
-                              >
-                                {isPending ? (
-                                  <Spinner className="text-muted-foreground size-3.5" />
-                                ) : (
-                                  <IconPlayerPlayFilled className="size-4" />
-                                )}
-                              </Button>
-                            }
-                          />
-                          <TooltipContent>Запустить</TooltipContent>
-                        </Tooltip>
-                      )}
-                      {isRunning && (
-                        <Tooltip>
-                          <TooltipTrigger
-                            render={
-                              <Button
-                                variant="outline"
-                                size="icon-sm"
-                                className="text-destructive hover:text-destructive/80"
-                                onClick={stopService}
-                                disabled={isPending}
-                              >
-                                {isPending ? (
-                                  <Spinner className="text-muted-foreground size-3.5" />
-                                ) : (
-                                  <IconPlayerStopFilled className="size-4" />
-                                )}
-                              </Button>
-                            }
-                          />
-                          <TooltipContent>Остановить</TooltipContent>
-                        </Tooltip>
-                      )}
-                    </>
-                  )}
-                </div>
-              </div>
-            </div>
+                    <Button
+                      variant="outline"
+                      size="icon-sm"
+                      className="xkeen-service-control text-emerald-500"
+                      onClick={startService}
+                      disabled={isPending}
+                      aria-label="Запустить VPN"
+                    >
+                      {isPending ? <Spinner className="size-3.5" /> : <IconPlayerPlayFilled className="size-3.5" />}
+                    </Button>
+                  )
+                }
+              />
+              <TooltipContent>{isRunning ? 'Остановить VPN' : 'Запустить VPN'}</TooltipContent>
+            </Tooltip>
+          )}
 
-            {/* Логотип */}
-            <div className="order-2 mx-auto flex shrink-0 items-center justify-center md:absolute md:left-1/2 md:order-2 md:mx-0 md:ml-0 md:-translate-x-1/2">
-              <a
-                href="https://github.com/zxc-rv/XKeen-UI"
-                target="_blank"
-                rel="noreferrer"
-                className="rounded-md transition-opacity hover:opacity-85"
-              >
-                <span className="bg-linear-to-r from-[#00D3F2] via-[#2B7FFF] to-[#155DFC] bg-clip-text text-[22px] font-semibold text-transparent sm:text-2xl md:text-[28px]">
-                  XKeen UI
-                </span>
-              </a>
-            </div>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button variant="ghost" size="icon-sm" onClick={onOpenSettings} aria-label="Настройки">
+                  <IconSettings className="size-4.5" />
+                </Button>
+              }
+            />
+            <TooltipContent>Настройки</TooltipContent>
+          </Tooltip>
 
-            {/* Правая сторона */}
-            <div className="order-3 ml-auto flex w-full items-center justify-start gap-1.5 md:w-auto md:justify-end">
-              {isConfigsLoading || !version ? (
-                <Skeleton className="h-9 w-35.75" />
-              ) : (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button variant="outline" onClick={onOpenCoreManage} disabled={isPending}>
-                        <CoreLogo core={currentCore} data-icon="inline-start" />
-                        <span className="text-[13px]">{capitalize(currentCore)}</span>
-                        {coreVersion && (
-                          <span className="text-muted-foreground/60 mt-0.5 text-xs" title={coreVersion}>
-                            {isMobile ? truncateCoreVersion(coreVersion) : coreVersion}
-                          </span>
-                        )}
-                        {isOutdatedCore && (
-                          <span className="relative mb-3 -ml-0.75 flex">
-                            <span className="absolute inline-flex size-full animate-ping rounded-full bg-blue-400 opacity-75" />
-                            <span className="relative inline-flex size-1.75 rounded-full bg-blue-500" />
-                          </span>
-                        )}
-                      </Button>
-                    }
-                  />
-                  <TooltipContent>Управление ядром</TooltipContent>
-                </Tooltip>
-              )}
-              {isConfigsLoading || !version ? (
-                <Skeleton className="h-9 w-18.75" />
-              ) : (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        variant="outline"
-                        onClick={() => onOpenUpdate('self')}
-                        disabled={isPending}
-                        className={cn(
-                          'relative overflow-hidden text-xs tracking-wider',
-                          isOutdatedUI ? 'border-none! text-cyan-300 hover:text-cyan-300' : ''
-                        )}
-                      >
-                        {isOutdatedUI && <ShineBorder duration={7} borderWidth={2} shineColor={['#00D3F2', '#2B7FFF', '#155DFC']} />}
-                        <IconBox data-icon="inline-start" className="size-4.5" />
-                        {version}
-                      </Button>
-                    }
-                  />
-                  <TooltipContent>{isOutdatedUI ? 'Доступно обновление' : 'Версия XKeen UI'}</TooltipContent>
-                </Tooltip>
-              )}
-              {isConfigsLoading || !version ? (
-                <Skeleton className="size-9" />
-              ) : (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button variant="outline" size="icon" onClick={onOpenSettings}>
-                        <IconSettings className="size-4.5" />
-                      </Button>
-                    }
-                  />
-                  <TooltipContent>Настройки</TooltipContent>
-                </Tooltip>
-              )}
-              {authEnabled &&
-                (isConfigsLoading || !version ? (
-                  <Skeleton className="size-9" />
-                ) : (
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <Button variant="outline" size="icon" onClick={onLogout}>
-                          <IconLogout className="size-4.5" />
-                        </Button>
-                      }
-                    />
-                    <TooltipContent>Выйти</TooltipContent>
-                  </Tooltip>
-                ))}
-            </div>
-          </div>
-        </fieldset>
+          {authEnabled && (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button variant="ghost" size="icon-sm" onClick={onLogout} aria-label="Выйти">
+                    <IconLogout className="size-4.5" />
+                  </Button>
+                }
+              />
+              <TooltipContent>Выйти</TooltipContent>
+            </Tooltip>
+          )}
+        </div>
       </TooltipProvider>
 
       <AlertDialog open={dnsWarningOpen} onOpenChange={setDnsWarningOpen}>

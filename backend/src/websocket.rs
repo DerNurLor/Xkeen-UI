@@ -33,14 +33,6 @@ pub async fn log_ws_handler(
     ws.on_upgrade(|socket| handle_log_socket(socket, state, params.file))
 }
 
-pub async fn update_ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(|socket| handle_update_socket(socket, state.update_session))
-}
-
-pub async fn exec_ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(|socket| handle_update_socket(socket, state.exec_session))
-}
-
 fn read_log_file(p: String, offset: u64, query: String, full: bool, tz: i32) -> (String, Vec<String>, u64) {
     let mut f = match File::open(&p) {
         Ok(f) => f,
@@ -252,45 +244,6 @@ async fn run_log_socket(socket: WebSocket, state: AppState, file: Option<String>
                         if tx.send(Message::Text(serde_json::json!({"type": t, "content": content}).to_string().into())).await.is_err() { break; }
                     } else if t == "clear"
                          && tx.send(Message::Text(serde_json::json!({"type": "clear"}).to_string().into())).await.is_err() { break; }
-                }
-            }
-        }
-    }
-}
-
-async fn handle_update_socket(socket: WebSocket, session: UpdateSession) {
-    let (mut tx, mut rx) = socket.split();
-    let mut update_rx = session.events.subscribe();
-    let history = session.history.read().unwrap().clone();
-    let mut last_seq = history.last().map_or(0, |event| event.seq);
-    let initial = serde_json::json!({ "type": "update", "history": history });
-    if tx.send(Message::Text(initial.to_string().into())).await.is_err() {
-        return;
-    }
-
-    loop {
-        tokio::select! {
-            msg = rx.next() => match msg {
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                _ => {}
-            },
-            result = update_rx.recv() => {
-                let payload = match result {
-                    Ok(event) if event.seq <= last_seq => continue,
-                    Ok(event) => {
-                        last_seq = event.seq;
-                        serde_json::json!({ "type": "update", "event": event })
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let history = session.history.read().unwrap().clone();
-                        let Some(newest_seq) = history.last().map(|event| event.seq) else { continue };
-                        last_seq = last_seq.max(newest_seq);
-                        serde_json::json!({ "type": "update", "history": history })
-                    }
-                    Err(_) => break,
-                };
-                if tx.send(Message::Text(payload.to_string().into())).await.is_err() {
-                    break;
                 }
             }
         }

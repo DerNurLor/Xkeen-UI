@@ -14,8 +14,8 @@
  * tests, so the classic key names/structures were kept for those nodes; the drift is noted inline
  * where it matters.
  */
-import { any, arr, bool, by, map, num, obj, str } from './schema'
 import type { SchemaNode } from './schema'
+import { any, arr, bool, by, map, num, obj, str } from './schema'
 
 // log.html
 const LOG_LEVELS = ['none', 'error', 'warning', 'info', 'debug'] as const

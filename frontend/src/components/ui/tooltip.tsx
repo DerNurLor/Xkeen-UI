@@ -19,6 +19,7 @@ function TooltipProvider({
   delayDuration?: number
   skipDelayDuration?: number
 }) {
+  void skipDelayDuration
   return <TooltipPrimitive.Provider data-slot="tooltip-provider" delay={delayDuration} {...props} />
 }
 

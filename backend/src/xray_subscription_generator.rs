@@ -5,7 +5,7 @@ use rquickjs::{Context, Function, Runtime};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-const GENERATOR: &str = include_str!("../../frontend/src/lib/generator.js");
+const GENERATOR: &str = include_str!(concat!(env!("OUT_DIR"), "/xray_generator.js"));
 const MAX_GENERATED_BYTES: usize = 1024 * 1024;
 
 fn browser_url(input: String) -> String {

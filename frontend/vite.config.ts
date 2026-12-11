@@ -8,7 +8,7 @@ export default defineConfig(() => {
   return {
     plugins: [react(), tailwindcss(), compression({ exclude: /index.html$/, deleteOriginalAssets: true, algorithms: ['gzip'] })],
     resolve: {
-      alias: { '@': path.resolve(__dirname, './src') },
+      alias: { '@': path.resolve(import.meta.dirname, './src') },
     },
     server: {
       proxy: {

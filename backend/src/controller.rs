@@ -17,9 +17,9 @@ const CORE_NAMES: [&str; 2] = ["xray", "mihomo"];
 
 #[derive(Deserialize)]
 pub struct ControlReq {
-    action: String,
+    pub action: String,
     #[serde(default)]
-    core: String,
+    pub core: String,
 }
 
 pub fn find_init_file(log_enabled: bool) -> Option<String> {

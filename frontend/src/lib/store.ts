@@ -3,14 +3,12 @@ import { create } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
 import { toast } from '../components/ui/toast'
 import { apiCall, clashFetch } from './api'
-import { getStoredStatusBarAccentColor, getStoredStatusBarStyle } from './status-bar-style'
-import { getStoredEmojiFont, getStoredTheme } from './theme'
 import { getStoredProxyLabelStyle } from './proxy-label-style'
+import { getStoredStatusBarAccentColor, getStoredStatusBarStyle } from './status-bar-style'
+import { getStoredEmojiFont, getStoredTheme, getStoredThemePreferences } from './theme'
 import {
-  DEFAULT_MIHOMO_REPO,
   DEFAULT_PING_TEST_TIMEOUT,
   DEFAULT_PING_TEST_URL,
-  DEFAULT_XRAY_REPO,
   type AppAction,
   type AppSettings,
   type AppState,
@@ -23,21 +21,18 @@ import { clashWsUrl } from './websocket'
 
 // ─── Zustand store ─────────────────────────────────────────────────────────────
 
+const storedThemePreferences = getStoredThemePreferences()
+
 const initialSettings: AppSettings = {
   statusBarStyle: getStoredStatusBarStyle(),
   statusBarAccentColor: getStoredStatusBarAccentColor(),
   proxyLabelStyle: getStoredProxyLabelStyle(),
   theme: getStoredTheme(),
+  ...storedThemePreferences,
   autoApply: false,
   guiRouting: false,
   guiOutbounds: false,
   guiLog: false,
-  autoCheckUI: 2,
-  autoCheckCore: 2,
-  backupCore: false,
-  githubProxies: [],
-  xrayRepo: DEFAULT_XRAY_REPO,
-  mihomoRepo: DEFAULT_MIHOMO_REPO,
   pingTestUrl: DEFAULT_PING_TEST_URL,
   pingTestTimeout: DEFAULT_PING_TEST_TIMEOUT,
   showSourceName: false,
@@ -51,8 +46,22 @@ const initialSettings: AppSettings = {
   timezone: 0,
   authEnabled: false,
   multiRouter: false,
+  appendConfigPathsXray: [],
+  appendConfigPathsMihomo: [],
   hiddenConfigFiles: [],
   configHistoryMaxSnapshots: 0,
+  rebootScheduleEnabled: false,
+  rebootScheduleTime: '04:00',
+  rebootScheduleWeekdays: [1, 2, 3, 4, 5, 6, 7],
+  telegramBotEnabled: false,
+  telegramBotTokenConfigured: false,
+  telegramBotTokenHint: '',
+  telegramBotAllowedChatIds: [],
+  telegramBotPanelUrl: '',
+  telegramBotRouteMode: 'direct',
+  telegramBotSubscriptionId: '',
+  telegramBotServerTag: '',
+  telegramBotNotifyServiceEvents: true,
   emojiFont: getStoredEmojiFont(),
 }
 
@@ -65,9 +74,6 @@ const initialState: AppState = {
   configs: [],
   isConfigsLoading: true,
   settings: initialSettings,
-  version: '',
-  isOutdatedUI: false,
-  isOutdatedCore: false,
   clashApiPort: null,
   clashApiSecret: null,
   clashApiUnix: null,
@@ -75,8 +81,8 @@ const initialState: AppState = {
   wsConnected: false,
   showDirtyModal: false,
   showCoreManageModal: false,
-  showUpdateModal: false,
   showImportModal: false,
+  showXraySubscriptionsModal: false,
   showImportAmneziaModal: false,
   showTemplateModal: false,
   showSettingsModal: false,
@@ -85,7 +91,6 @@ const initialState: AppState = {
   showGeoBrowseModal: false,
   showRouteTestModal: false,
   showBackupsModal: false,
-  updateModalCore: '',
   pendingSaveAction: null,
 }
 
@@ -130,8 +135,6 @@ const useStore = create<StoreState>((set) => ({
         }
         case 'SET_SETTINGS':
           return { settings: { ...state.settings, ...action.settings } }
-        case 'SET_VERSION':
-          return { version: action.version, isOutdatedUI: action.isOutdatedUI, isOutdatedCore: action.isOutdatedCore }
         case 'SET_DASHBOARD_PORT':
           return {
             clashApiPort: action.port,
@@ -144,8 +147,6 @@ const useStore = create<StoreState>((set) => ({
           return { wsConnected: action.connected }
         case 'SHOW_MODAL':
           return { [action.modal]: action.show }
-        case 'SET_UPDATE_MODAL_CORE':
-          return { updateModalCore: action.core }
         case 'SET_PENDING_SAVE_ACTION':
           return { pendingSaveAction: action.action }
         default:
@@ -165,8 +166,8 @@ type CoreState = Omit<
   AppState,
   | 'showDirtyModal'
   | 'showCoreManageModal'
-  | 'showUpdateModal'
   | 'showImportModal'
+  | 'showXraySubscriptionsModal'
   | 'showTemplateModal'
   | 'showSettingsModal'
   | 'showCommentsWarningModal'
@@ -175,7 +176,6 @@ type CoreState = Omit<
   | 'showBackupsModal'
   | 'showImportAmneziaModal'
   | 'showGeoBrowseModal'
-  | 'updateModalCore'
   | 'pendingSaveAction'
   | 'connections'
   | 'wsConnected'
@@ -187,8 +187,8 @@ type ModalState = Pick<
   AppState,
   | 'showDirtyModal'
   | 'showCoreManageModal'
-  | 'showUpdateModal'
   | 'showImportModal'
+  | 'showXraySubscriptionsModal'
   | 'showImportAmneziaModal'
   | 'showTemplateModal'
   | 'showSettingsModal'
@@ -197,7 +197,6 @@ type ModalState = Pick<
   | 'showRouteTestModal'
   | 'showBackupsModal'
   | 'showGeoBrowseModal'
-  | 'updateModalCore'
   | 'pendingSaveAction'
 >
 
@@ -212,9 +211,6 @@ const selectCoreState = (s: StoreState): CoreState => ({
   coreVersions: s.coreVersions,
   availableCores: s.availableCores,
   isConfigsLoading: s.isConfigsLoading,
-  version: s.version,
-  isOutdatedUI: s.isOutdatedUI,
-  isOutdatedCore: s.isOutdatedCore,
   clashApiPort: s.clashApiPort,
   clashApiSecret: s.clashApiSecret,
   clashApiUnix: s.clashApiUnix,
@@ -291,8 +287,8 @@ export function useModalContext() {
     useShallow((s): ModalState => ({
       showDirtyModal: s.showDirtyModal,
       showCoreManageModal: s.showCoreManageModal,
-      showUpdateModal: s.showUpdateModal,
       showImportModal: s.showImportModal,
+      showXraySubscriptionsModal: s.showXraySubscriptionsModal,
       showImportAmneziaModal: s.showImportAmneziaModal,
       showTemplateModal: s.showTemplateModal,
       showSettingsModal: s.showSettingsModal,
@@ -301,7 +297,6 @@ export function useModalContext() {
       showGeoBrowseModal: s.showGeoBrowseModal,
       showRouteTestModal: s.showRouteTestModal,
       showBackupsModal: s.showBackupsModal,
-      updateModalCore: s.updateModalCore,
       pendingSaveAction: s.pendingSaveAction,
     }))
   )
@@ -657,7 +652,11 @@ export function appendPingEntries(results: { tag: string; delay: number; error?:
   })
 }
 
-// ─── Global tick for timeAgo refresh (every 1s) ────────────────────────────────
+// ─── Global tick for timeAgo refresh ──────────────────────────────────────────
 
 export const useNowStore = create<{ tick: number }>(() => ({ tick: 0 }))
-setInterval(() => useNowStore.setState((s) => ({ tick: s.tick + 1 })), 1000)
+setInterval(() => {
+  if (document.visibilityState === 'visible') {
+    useNowStore.setState((state) => ({ tick: state.tick + 1 }))
+  }
+}, 30_000)

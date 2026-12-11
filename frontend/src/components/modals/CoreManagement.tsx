@@ -19,7 +19,6 @@ import { CoreLogo } from '../ui/core-logo'
 
 interface Props {
   onSwitchCore: (core: string) => void
-  onOpenUpdate: (core: string) => void
 }
 
 const CORES = [
@@ -27,10 +26,10 @@ const CORES = [
   { id: 'mihomo', label: 'Mihomo' },
 ]
 
-export function CoreManageModal({ onSwitchCore, onOpenUpdate }: Props) {
+export function CoreManageModal({ onSwitchCore }: Props) {
   const { state } = useAppContext()
   const { modals, dispatch } = useModalContext()
-  const { currentCore, coreVersions, availableCores } = state
+  const { currentCore, availableCores } = state
   const dnsStatus = useDnsStatusStore((s) => s.status)
 
   const isDnsEnabled = currentCore === 'mihomo' && !!dnsStatus && dnsStatus.dnsOverride && dnsStatus.dnsMihomo
@@ -62,8 +61,6 @@ export function CoreManageModal({ onSwitchCore, onOpenUpdate }: Props) {
             {CORES.map((core, i) => {
               const isActive = currentCore === core.id
               const isInstalled = availableCores.includes(core.id)
-              const version = coreVersions[core.id as keyof typeof coreVersions]
-
               return (
                 <div key={core.id}>
                   {i > 0 && <Separator className="mb-4" />}
@@ -85,7 +82,7 @@ export function CoreManageModal({ onSwitchCore, onOpenUpdate }: Props) {
                           </Badge>
                         )}
                       </div>
-                      {isInstalled && <p className="text-muted-foreground mt-0.5 text-xs">{version || 'Установлено'}</p>}
+                      {isInstalled && <p className="text-muted-foreground mt-0.5 text-xs">Установлено</p>}
                     </div>
                     <div className="flex items-center gap-2">
                       {!isActive && isInstalled && (
@@ -93,16 +90,6 @@ export function CoreManageModal({ onSwitchCore, onOpenUpdate }: Props) {
                           Переключить
                         </Button>
                       )}
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => {
-                          close()
-                          onOpenUpdate(core.id)
-                        }}
-                      >
-                        {isInstalled ? 'Обновить' : 'Установить'}
-                      </Button>
                     </div>
                   </div>
                 </div>

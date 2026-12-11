@@ -4,10 +4,10 @@ import { ClearIcon } from '@/components/ui/clear-icon'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group'
+import { Kbd } from '@/components/ui/kbd'
+import { Popover, PopoverContent, PopoverHeader, PopoverTitle, PopoverTrigger } from '@/components/ui/popover'
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
-import { Popover, PopoverContent, PopoverHeader, PopoverTitle, PopoverTrigger } from '@/components/ui/popover'
-import { Kbd } from '@/components/ui/kbd'
 import {
   IconBolt,
   IconCode,
@@ -18,15 +18,15 @@ import {
   IconPlugX,
   IconTrash,
 } from '@tabler/icons-react'
+import { parse as parseJsonc } from 'jsonc-parser'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiCall } from '../../../lib/api'
 import { appendPingEntries, clearPingHistory, useAppActions, usePingHistoryStore, type PingEntry } from '../../../lib/store'
 import type { Config } from '../../../lib/types'
 import { cn, copyText } from '../../../lib/utils'
-import { parse as parseJsonc } from 'jsonc-parser'
 import type { CodeMirrorRef } from '../CodeMirror'
-import { IndexBadge } from './IndexBadge'
 import { ProviderEditor, type ProviderEditorHandle } from '../editor/ProviderEditor'
+import { IndexBadge } from './IndexBadge'
 
 type Outbound = Record<string, any>
 

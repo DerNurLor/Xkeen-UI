@@ -6,12 +6,12 @@ import {
   gotoLine,
   openSearchPanel,
   search,
+  SearchQuery,
   selectNextOccurrence,
   selectSelectionMatches,
-  SearchQuery,
   setSearchQuery,
 } from '@codemirror/search'
-import { Prec, StateEffect, StateField, type Extension, type EditorState } from '@codemirror/state'
+import { Prec, StateEffect, StateField, type EditorState, type Extension } from '@codemirror/state'
 import { EditorView, keymap, type KeyBinding, type Panel, type ViewUpdate } from '@codemirror/view'
 import type { ThemeSpec } from '../types'
 

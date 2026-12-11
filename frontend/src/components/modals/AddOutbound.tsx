@@ -7,12 +7,21 @@ import { Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, 
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { apiCall } from '@/lib/api'
 import { copyText } from '@/lib/utils'
-import { IconCheck, IconCopy, IconInfoCircle, IconLink, IconPlus, IconRefresh, IconReplace } from '@tabler/icons-react'
+import {
+  IconCheck,
+  IconCopy,
+  IconInfoCircle,
+  IconLink,
+  IconPlus,
+  IconRefresh,
+  IconReplace,
+} from '@tabler/icons-react'
 import { useMemo, useState } from 'react'
 import {
   listMihomoProviders,
@@ -24,7 +33,6 @@ import {
 } from '../../lib/mihomoReplace'
 import { useAppContext, useModalContext } from '../../lib/store'
 import { InputGroup, InputGroupAddon, InputGroupInput } from '../ui/input-group'
-import { SelectGroup } from '@/components/ui/select'
 
 const CLIENT_FINGERPRINTS = ['chrome', 'firefox', 'safari', 'iOS', 'android', 'edge', '360', 'qq', 'random']
 
@@ -312,9 +320,7 @@ export function ImportModal({ onGenerate, onAddToConfig, onReplace }: Props) {
   const [providerNameAutoSet, setProviderNameAutoSet] = useState(false)
 
   const isValidUri = SUPPORTED_PROTOCOLS.some((p) => {
-    if (p === 'http://' && state.currentCore !== 'mihomo') return false
-    if (p === 'https://' && state.currentCore !== 'mihomo') return false
-    return uri.trim().toLowerCase().startsWith(p)
+    return uri.toLowerCase().startsWith(p)
   })
   const isXraySubscriptionUrl = state.currentCore === 'xray' && /^https:\/\//i.test(uri.trim())
 
@@ -431,8 +437,32 @@ export function ImportModal({ onGenerate, onAddToConfig, onReplace }: Props) {
     updateSubField('hwid', randomHwid())
   }
 
-  function addSubToConfig(position: 'start' | 'end') {
+  async function addSubToConfig(position: 'start' | 'end') {
     if (!subForm) return
+    if (state.currentCore === 'xray') {
+      try {
+        const result = await apiCall<{ success: boolean; error?: string }>('POST', 'xray-subscriptions', {
+          id: '',
+          name: subForm.name.trim(),
+          url: subForm.url.trim(),
+          enabled: true,
+          interval_minutes: Math.max(5, Math.round(subForm.interval / 60)),
+          update_on_startup: true,
+          user_agent: subForm.userAgent || 'Xray/26.11.9',
+          headers: subForm.headerEnable ? { 'User-Agent': subForm.userAgent, ...(subForm.hwid ? { 'x-hwid': subForm.hwid } : {}) } : {},
+          include: subForm.filterEnable ? subForm.filter : '',
+          exclude: subForm.filterEnable ? subForm.excludeFilter : '',
+          tag_prefix: `${subForm.name.trim()} · `,
+          node_count: 0,
+        })
+        if (!result.success) throw new Error(result.error)
+        showToast('Подписка Xray добавлена и загружена')
+        close()
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : 'Ошибка добавления подписки', 'error')
+      }
+      return
+    }
     const content = generateSubYaml(subForm)
     onAddToConfig(content, 'proxy-provider', position)
     close()
@@ -823,23 +853,25 @@ export function ImportModal({ onGenerate, onAddToConfig, onReplace }: Props) {
                 </Tabs>
 
                 <div className="border-border bg-muted/10 flex w-full shrink-0 gap-2 border-t p-2">
+                  {state.currentCore === 'mihomo' && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={replaceOpen}
+                      className="min-w-0 flex-1 shrink gap-1.5 px-1.5 text-xs sm:px-2.5 max-sm:[&_svg]:hidden"
+                      onClick={() => void addSubToConfig('start')}
+                    >
+                      <IconPlus /> <span className="truncate">В начало</span>
+                    </Button>
+                  )}
                   <Button
                     variant="outline"
                     size="sm"
                     disabled={replaceOpen}
                     className="min-w-0 flex-1 shrink gap-1.5 px-1.5 text-xs sm:px-2.5 max-sm:[&_svg]:hidden"
-                    onClick={() => addSubToConfig('start')}
+                    onClick={() => void addSubToConfig('end')}
                   >
-                    <IconPlus /> <span className="truncate">В начало</span>
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={replaceOpen}
-                    className="min-w-0 flex-1 shrink gap-1.5 px-1.5 text-xs sm:px-2.5 max-sm:[&_svg]:hidden"
-                    onClick={() => addSubToConfig('end')}
-                  >
-                    <IconPlus /> <span className="truncate">В конец</span>
+                    <IconPlus /> <span className="truncate">{state.currentCore === 'xray' ? 'Добавить подписку' : 'В конец'}</span>
                   </Button>
                   {isMihomoProviderFlow && (
                     <Button

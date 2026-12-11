@@ -24,11 +24,6 @@ export function TemplateModal({ onImport }: { onImport: (url: string) => Promise
 
   const close = () => dispatch({ type: 'SHOW_MODAL', modal: 'showTemplateModal', show: false })
 
-  useEffect(() => {
-    if (modals.showTemplateModal) loadTemplates()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modals.showTemplateModal, currentCore])
-
   async function loadTemplates() {
     if (!templatesCache) {
       setLoading(true)
@@ -47,6 +42,11 @@ export function TemplateModal({ onImport }: { onImport: (url: string) => Promise
     setTemplates(list)
     if (list.length > 0) setSelectedUrl(list[0].url)
   }
+
+  useEffect(() => {
+    if (modals.showTemplateModal) void loadTemplates()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modals.showTemplateModal, currentCore])
 
   async function handleImport() {
     if (!selectedUrl) return
@@ -74,7 +74,9 @@ export function TemplateModal({ onImport }: { onImport: (url: string) => Promise
               <span>
                 Выберите готовый шаблон конфигурации для <span className="text-chart-2 font-semibold">{capitalize(currentCore)}</span>
               </span>
-              {!loading && <Badge className="h-6 w-6 rounded-full border-blue-500/20 bg-blue-500/10 text-blue-400">{templates.length}</Badge>}
+              {!loading && (
+                <Badge className="h-6 w-6 rounded-full border-blue-500/20 bg-blue-500/10 text-blue-400">{templates.length}</Badge>
+              )}
             </DialogDescription>
           </DialogHeader>
 

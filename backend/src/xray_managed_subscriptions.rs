@@ -5,7 +5,7 @@ use crate::logger::log;
 use crate::types::{AppState, XRAY_CONF_DIR};
 use crate::xray_subscription_nodes::{FINGERPRINTS, is_service_outbound, migrate_split_identities, reconcile};
 use crate::xray_subscription_transaction::{SubscriptionFiles, read_optional, remove_if_present, write_atomic};
-use crate::xray_subscriptions::{FetchSubscription, Validators, fetch_with_validators, load_preview, prune_previews};
+use crate::xray_subscriptions_upstream::{FetchSubscription, Validators, fetch_with_validators, load_preview, prune_previews};
 use axum::extract::{Path as RoutePath, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};

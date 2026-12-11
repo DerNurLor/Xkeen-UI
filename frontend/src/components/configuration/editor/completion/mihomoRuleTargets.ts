@@ -82,8 +82,7 @@ function configuredSelectorOptions(state: EditorState): Completion[] {
     }
     if (!inProxyGroups) continue
 
-    const match = /^[ \t]*-[ \t]*name[ \t]*:[ \t]*(.*?)[ \t]*$/u.exec(text)
-      ?? /^[ \t]+name[ \t]*:[ \t]*(.*?)[ \t]*$/u.exec(text)
+    const match = /^[ \t]*-[ \t]*name[ \t]*:[ \t]*(.*?)[ \t]*$/u.exec(text) ?? /^[ \t]+name[ \t]*:[ \t]*(.*?)[ \t]*$/u.exec(text)
     if (!match) continue
     const raw = (match[1] ?? '').replace(/[ \t]+#.*/u, '').trim()
     const quoted = /^(?:"([\s\S]*)"|'([\s\S]*)')$/u.exec(raw)
@@ -112,7 +111,7 @@ function ruleTargetOptions(state: EditorState): Completion[] {
 
 export function mihomoRuleTargetOptionsAt(
   state: EditorState,
-  pos: number,
+  pos: number
 ): { from: number; to: number; options: Completion[]; validFor: RegExp } | null {
   const parsed = ruleFieldsAtLine(state, pos)
   if (!parsed || /^(?:NOT|OR|AND)$/iu.test(parsed.type)) return null

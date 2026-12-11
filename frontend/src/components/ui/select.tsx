@@ -1,5 +1,5 @@
+import type { SelectRootChangeEventDetails, SelectRootProps } from '@base-ui/react/select'
 import { Select as SelectPrimitive } from '@base-ui/react/select'
-import type { SelectRootProps, SelectRootChangeEventDetails } from '@base-ui/react/select'
 import * as React from 'react'
 
 import { cn } from '@/lib/utils'

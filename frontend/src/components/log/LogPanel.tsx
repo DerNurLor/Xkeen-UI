@@ -13,10 +13,10 @@ import { useSettings } from '../../lib/store'
 import { cn } from '../../lib/utils'
 import type { WsMessage } from '../../lib/websocket'
 import { useWebSocket } from '../../lib/websocket'
+import { ClearIcon } from '../ui/clear-icon'
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '../ui/input-group'
 import { AddRouterDialog } from './multi-routers/AddRouterDialog'
 import { RoutersListPanel } from './multi-routers/RoutersListPanel'
-import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '../ui/input-group'
-import { ClearIcon } from '../ui/clear-icon'
 
 const LOG_FILES = ['error.log', 'access.log']
 const MAX_LINES = 1000

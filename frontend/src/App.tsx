@@ -1,11 +1,16 @@
 import { MANAGED_XRAY_SUBSCRIPTIONS_CHANGED } from '@/lib/xray-subscription-config'
-import { XraySubscriptions } from './components/modals/XraySubscriptions'
+import { XraySubscriptions as ManagedXraySubscriptions } from './components/modals/ManagedXraySubscriptions'
 import { readXrayOutbounds, updateOwnedXrayNode, XRAY_SUBSCRIPTION_PREFIX, type SubscriptionResponse } from '@/lib/xray-subscription-config'
 import { AnimatePresence, motion } from 'framer-motion'
-import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { LoginForm } from './components/auth/Login'
 import type { CodeMirrorRef } from './components/configuration/CodeMirror'
-import { ConfigPanel, type PanelTab } from './components/configuration/ConfigPanel'
+import { ConfigPanel } from './components/configuration/ConfigPanel'
+import { DashboardHeader } from './components/dashboard/DashboardHeader'
+import { DashboardHome } from './components/dashboard/DashboardHome'
+import { DashboardNavigation } from './components/dashboard/DashboardNavigation'
+import { SystemMonitor } from './components/dashboard/SystemMonitor'
+import type { DashboardSection, WorkspaceSection } from './components/dashboard/types'
 import { ImportModal } from './components/modals/AddOutbound'
 import { CommentsWarningModal } from './components/modals/CommentsWarning'
 import { CoreManageModal } from './components/modals/CoreManagement'
@@ -13,17 +18,17 @@ import { GeoScanModal } from './components/modals/GeoScan'
 import { GeoBrowseModal } from './components/modals/GeoBrowse'
 import { ImportAmneziaModal } from './components/modals/ImportAmnezia'
 import { RouteTesterModal } from './components/modals/RouteTester'
-import { SettingsModal } from './components/modals/Settings'
+import { SettingsPage } from './components/modals/Settings'
 import { TemplateModal } from './components/modals/Templates'
-import { UpdateModal } from './components/modals/Update'
-import { StatusBar } from './components/status/StatusBar'
+import { XraySubscriptionsModal } from './components/modals/XraySubscriptions'
 import { Toaster } from './components/ui/toast'
 import { apiCall, capitalize } from './lib/api'
+import { resolveAuthState, type AuthState } from './lib/auth-state.mjs'
 import { useLazyMount } from './lib/loader'
-import { ONLINE_PING_INTERVAL_MS, LOCAL_ROUTER_ID, routerId } from './lib/multi-routers/model'
-import { applyRoutersFromSettings, refreshAllOnline } from './lib/multi-routers/actions'
-import { useRoutersStore } from './lib/multi-routers/store'
 import { listMihomoTakenNames, replaceMihomoProvider, replaceMihomoProxy } from './lib/mihomoReplace'
+import { applyRoutersFromSettings, refreshAllOnline } from './lib/multi-routers/actions'
+import { LOCAL_ROUTER_ID, ONLINE_PING_INTERVAL_MS, routerId } from './lib/multi-routers/model'
+import { useRoutersStore } from './lib/multi-routers/store'
 import {
   fetchClashProxies,
   fetchClashRuleProviders,
@@ -35,19 +40,24 @@ import {
   useModalContext,
   useSettings,
 } from './lib/store'
-import { applyEmojiFont, applyTheme, THEME_MEDIA_QUERY } from './lib/theme'
+import { applyEmojiFont, applyTheme, applyThemePreferences, THEME_MEDIA_QUERY } from './lib/theme'
 import {
-  DEFAULT_MIHOMO_REPO,
   DEFAULT_PING_TEST_TIMEOUT,
   DEFAULT_PING_TEST_URL,
-  DEFAULT_XRAY_REPO,
   type Config,
   type EmojiFont,
+  type ThemeAccent,
+  type ThemeContrast,
   type ThemeMode,
+  type ThemeMotion,
+  type ThemeRadius,
+  type ThemeScale,
 } from './lib/types'
 import { parseClashApiCredentials } from './lib/utils'
 import { parseXraySubscriptionResponse, planXraySubscription, readSubscriptions, updateXrayOutbounds } from './lib/xray-subscription-config'
 import { parse as parseJsonc } from 'jsonc-parser'
+
+const PluginsPage = lazy(() => import('./components/dashboard/PluginsPage').then((module) => ({ default: module.PluginsPage })))
 
 function useThemeMode(theme: ThemeMode) {
   useEffect(() => {
@@ -68,34 +78,41 @@ function useEmojiFont(font: EmojiFont) {
   }, [font])
 }
 
+function useThemePreferences(
+  themeAccent: ThemeAccent,
+  themeScale: ThemeScale,
+  themeRadius: ThemeRadius,
+  themeContrast: ThemeContrast,
+  themeMotion: ThemeMotion
+) {
+  useEffect(() => {
+    applyThemePreferences({ themeAccent, themeScale, themeRadius, themeContrast, themeMotion })
+  }, [themeAccent, themeScale, themeRadius, themeContrast, themeMotion])
+}
+
 interface ModalManagerProps {
   onSwitchCore: (core: string) => void
-  onInstalled: () => void
   onGenerate: (uri: string, excludeName?: string) => { content: string; type: string } | null
   onAddToConfig: (content: string, type: string, position: 'start' | 'end') => void
   onReplace: (kind: 'proxy' | 'provider', content: string, oldName: string, renameRefs: boolean) => void
   onImportTemplate: (url: string) => Promise<void>
-  openModal: (modal: string) => void
 }
 
 const ModalManager = memo(function ModalManager({
   onSwitchCore,
-  onInstalled,
   onGenerate,
   onAddToConfig,
   onReplace,
   onImportTemplate,
-  openModal,
 }: ModalManagerProps) {
-  const { modals, dispatch } = useModalContext()
+  const { modals } = useModalContext()
 
   const mountCommentsWarning = useLazyMount(modals.showCommentsWarningModal)
   const mountCoreManage = useLazyMount(modals.showCoreManageModal)
-  const mountUpdate = useLazyMount(modals.showUpdateModal)
   const mountImport = useLazyMount(modals.showImportModal)
+  const mountXraySubscriptions = useLazyMount(modals.showXraySubscriptionsModal)
   const mountAmneziaImport = useLazyMount(modals.showImportAmneziaModal)
   const mountTemplate = useLazyMount(modals.showTemplateModal)
-  const mountSettings = useLazyMount(modals.showSettingsModal)
   const mountGeoScan = useLazyMount(modals.showGeoScanModal)
   const mountGeoBrowse = useLazyMount(modals.showGeoBrowseModal)
   const mountRouteTest = useLazyMount(modals.showRouteTestModal)
@@ -103,20 +120,11 @@ const ModalManager = memo(function ModalManager({
   return (
     <>
       {mountCommentsWarning && <CommentsWarningModal />}
-      {mountCoreManage && (
-        <CoreManageModal
-          onSwitchCore={onSwitchCore}
-          onOpenUpdate={(core: string) => {
-            dispatch({ type: 'SET_UPDATE_MODAL_CORE', core })
-            openModal('showUpdateModal')
-          }}
-        />
-      )}
-      {mountUpdate && <UpdateModal onInstalled={onInstalled} />}
+      {mountCoreManage && <CoreManageModal onSwitchCore={onSwitchCore} />}
       {mountImport && <ImportModal onGenerate={onGenerate} onAddToConfig={onAddToConfig} onReplace={onReplace} />}
+      {mountXraySubscriptions && <XraySubscriptionsModal />}
       {mountAmneziaImport && <ImportAmneziaModal onAddToConfig={onAddToConfig} />}
       {mountTemplate && <TemplateModal onImport={onImportTemplate} />}
-      {mountSettings && <SettingsModal />}
       {mountGeoScan && <GeoScanModal />}
       {mountGeoBrowse && <GeoBrowseModal />}
       {mountRouteTest && <RouteTesterModal />}
@@ -131,8 +139,8 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
   const activeCore = useCurrentCore()
   const [subscriptionsOpen, setSubscriptionsOpen] = useState(false)
   const mountSubscriptions = useLazyMount(subscriptionsOpen)
-  const [activePanel, setActivePanel] = useState<PanelTab>('selectors')
   const editorRef = useRef<CodeMirrorRef | null>(null)
+  const [dashboardPanel, setDashboardPanel] = useState<DashboardSection>('home')
   const configActionsRef = useRef<{ switchTab: (index: number) => void; getActiveIndex: () => number }>({
     switchTab: () => {},
     getActiveIndex: () => 0,
@@ -208,78 +216,6 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
     return () => window.removeEventListener(MANAGED_XRAY_SUBSCRIPTIONS_CHANGED, refreshManagedConfigs)
   }, [loadConfigs])
 
-  const fetchVersion = useCallback(
-    async (path: string, showUpdateToast: boolean) => {
-      try {
-        const data = await apiCall<any>('GET', path)
-        if (!data.success) return
-
-        const ui = data['xkeen-ui']
-        if (!ui) return
-
-        let isOutdatedCore = false
-        const coreVersions: Record<string, string> = {}
-        for (const core of ['mihomo', 'xray']) {
-          if (data[core]?.version) {
-            coreVersions[core] = data[core].version
-            if (data[core].outdated) isOutdatedCore = true
-          }
-        }
-
-        dispatch({
-          type: 'SET_VERSION',
-          version: ui.version,
-          isOutdatedUI: !!ui.outdated,
-          isOutdatedCore,
-        })
-
-        if (Object.keys(coreVersions).length > 0) {
-          const appState = getAppState()
-          dispatch({
-            type: 'SET_CORE_INFO',
-            currentCore: appState.currentCore,
-            coreVersions: { ...appState.coreVersions, ...coreVersions },
-            availableCores: appState.availableCores,
-          })
-        }
-
-        if (!showUpdateToast) return
-        if (ui.show_toast)
-          showToast({
-            title: 'Доступно обновление',
-            body: 'Доступна новая версия XKeen UI',
-            persistent: true,
-            id: 'update-ui',
-            ...(ui.link && { action: { url: ui.link } }),
-          })
-
-        for (const core of ['mihomo', 'xray']) {
-          const entry = data[core]
-          if (entry?.show_toast) {
-            showToast({
-              title: 'Доступно обновление',
-              body: `Доступна новая версия ${capitalize(core)}`,
-              persistent: true,
-              id: `update-${core}`,
-              ...(entry.link ? { action: { url: entry.link } } : {}),
-            })
-          }
-        }
-      } catch {
-        /* ignore */
-      }
-    },
-    [dispatch, showToast]
-  )
-
-  const checkVersion = useCallback(
-    async (showUpdateToast = false) => {
-      await fetchVersion('version', showUpdateToast)
-      if (showUpdateToast) await fetchVersion('version/check', true)
-    },
-    [fetchVersion]
-  )
-
   useEffect(() => {
     const loadSettings = async () => {
       const data = await apiCall<any>('GET', 'settings')
@@ -291,13 +227,7 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
             guiRouting: data.gui.routing,
             guiOutbounds: data.gui.outbounds ?? false,
             guiLog: data.gui.log,
-            autoCheckUI: data.updater.auto_check_ui ?? 2,
-            autoCheckCore: data.updater.auto_check_core ?? 2,
             configHistoryMaxSnapshots: data.config_history?.max_snapshots ?? 0,
-            backupCore: data.updater.backup_core,
-            githubProxies: data.updater.github_proxy || [],
-            xrayRepo: data.updater.xray_repo ?? DEFAULT_XRAY_REPO,
-            mihomoRepo: data.updater.mihomo_repo ?? DEFAULT_MIHOMO_REPO,
             pingTestUrl: data.clash_api?.ping_url ?? DEFAULT_PING_TEST_URL,
             pingTestTimeout: data.clash_api?.ping_timeout ?? DEFAULT_PING_TEST_TIMEOUT,
             showSourceName: data.clash_api?.show_source_name ?? false,
@@ -311,7 +241,21 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
             timezone: data.log.timezone,
             authEnabled: !!data.auth?.enabled,
             multiRouter: data.plugins?.multi_router ?? false,
+            appendConfigPathsXray: data.append_config_paths?.xray ?? [],
+            appendConfigPathsMihomo: data.append_config_paths?.mihomo ?? [],
             hiddenConfigFiles: data.ui?.hidden_files ?? [],
+            rebootScheduleEnabled: data.reboot_schedule?.enabled ?? false,
+            rebootScheduleTime: data.reboot_schedule?.time ?? '04:00',
+            rebootScheduleWeekdays: data.reboot_schedule?.weekdays ?? [1, 2, 3, 4, 5, 6, 7],
+            telegramBotEnabled: data.telegram_bot?.enabled ?? false,
+            telegramBotTokenConfigured: data.telegram_bot?.token_configured ?? false,
+            telegramBotTokenHint: data.telegram_bot?.token_hint ?? '',
+            telegramBotAllowedChatIds: data.telegram_bot?.allowed_chat_ids ?? [],
+            telegramBotPanelUrl: data.telegram_bot?.panel_url ?? '',
+            telegramBotRouteMode: data.telegram_bot?.route_mode ?? 'direct',
+            telegramBotSubscriptionId: data.telegram_bot?.subscription_id ?? '',
+            telegramBotServerTag: data.telegram_bot?.server_tag ?? '',
+            telegramBotNotifyServiceEvents: data.telegram_bot?.notify_service_events ?? true,
           },
         })
         if (Array.isArray(data.plugins?.routers)) {
@@ -325,14 +269,13 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
         await loadSettings()
         const currentCore = await checkStatus()
         if (currentCore) loadConfigs(currentCore)
-        checkVersion(true)
       } catch {
         showToast('Ошибка инициализации', 'error')
       }
     }
 
     init()
-  }, [checkStatus, loadConfigs, dispatch, showToast, checkVersion])
+  }, [checkStatus, loadConfigs, dispatch, showToast])
 
   useEffect(() => {
     if (activeCore === 'xray' && guiOutbounds) fetchPingHistory()
@@ -341,8 +284,11 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
   const onlineTargetsKey = useRoutersStore((s) => [LOCAL_ROUTER_ID, ...s.routers.map(routerId)].join('|'))
   useEffect(() => {
     if (!multiRouter) return
-    void refreshAllOnline()
-    const timer = setInterval(() => void refreshAllOnline(), ONLINE_PING_INTERVAL_MS)
+    const refreshVisibleRouters = () => {
+      if (!document.hidden) void refreshAllOnline()
+    }
+    refreshVisibleRouters()
+    const timer = setInterval(refreshVisibleRouters, ONLINE_PING_INTERVAL_MS)
     return () => clearInterval(timer)
   }, [onlineTargetsKey, multiRouter])
 
@@ -676,80 +622,125 @@ function AppContent({ onLogout }: { onLogout: () => void }) {
   )
 
   const logout = onLogout
-  const onInstalled = useCallback(() => void checkVersion(), [checkVersion])
   const openModal = useCallback(
     (modal: string) => setTimeout(() => dispatch({ type: 'SHOW_MODAL', modal: modal as any, show: true }), 0),
     [dispatch]
   )
 
+  const openDashboardPanel = (panel: DashboardSection) => {
+    setDashboardPanel(panel)
+  }
+
+  useEffect(() => {
+    const allowed =
+      activeCore === 'mihomo'
+        ? new Set<DashboardSection>(['home', 'system', 'selectors', 'connections', 'dns', 'plugins', 'config', 'settings'])
+        : new Set<DashboardSection>([
+            'home',
+            'system',
+            'subscriptions',
+            'routing',
+            'connections',
+            'firewall',
+            'plugins',
+            'config',
+            'settings',
+          ])
+    if (!allowed.has(dashboardPanel)) setDashboardPanel('home')
+  }, [activeCore, dashboardPanel])
+
   return (
-    <div className="app-viewport bg-muted dark:bg-background flex h-dvh flex-col overflow-hidden md:h-auto md:min-h-dvh md:overflow-visible">
-      <div aria-hidden="true" className="status-bar-tint" />
-      <main className="flex min-h-0 flex-1 flex-col md:min-h-[auto]">
-        <div className="mx-auto flex min-h-0 w-full max-w-7xl flex-1 flex-col gap-2 pt-0 pb-1 md:min-h-[auto] md:gap-3 md:py-3 md:pr-[max(0.75rem,env(safe-area-inset-right))] md:pl-[max(0.75rem,env(safe-area-inset-left))]">
-          <StatusBar
-            onOpenCoreManage={() => openModal('showCoreManageModal')}
-            onOpenSettings={() => openModal('showSettingsModal')}
-            onRefreshStatus={() => void checkStatus()}
-            onOpenUpdate={(core: string) => {
-              dispatch({ type: 'SET_UPDATE_MODAL_CORE', core })
-              openModal('showUpdateModal')
-            }}
-            onLogout={logout}
-            className={activePanel === 'log' ? undefined : 'max-md:hidden'}
-          />
-          <ConfigPanel
-            editorRef={editorRef}
-            configActionsRef={configActionsRef}
-            onPanelChange={setActivePanel}
-            onOpenImport={() => openModal('showImportModal')}
-            onOpenXraySubscriptions={() => setSubscriptionsOpen(true)}
-            onOpenImportAmnezia={() => openModal('showImportAmneziaModal')}
-            onOpenTemplate={() => openModal('showTemplateModal')}
-            onOpenGeoScan={() => openModal('showGeoScanModal')}
-            onOpenGeoBrowse={() => openModal('showGeoBrowseModal')}
-            onOpenRouteTest={() => openModal('showRouteTestModal')}
-            onOpenBackups={() => openModal('showBackupsModal')}
-            onRefreshConfigs={() => loadConfigs(undefined, false, true)}
-          />
-        </div>
-      </main>
-      <Toaster />
-      {activeCore === 'xray' && mountSubscriptions && (
-        <XraySubscriptions open={subscriptionsOpen} onClose={() => setSubscriptionsOpen(false)} onImport={importXraySubscription} />
+    <div className="xkeen-dashboard bg-muted dark:bg-background min-h-dvh">
+      <DashboardHeader
+        onOpenCoreManage={() => openModal('showCoreManageModal')}
+        onOpenSettings={() => openDashboardPanel('settings')}
+        onRefreshStatus={() => void checkStatus()}
+        onLogout={logout}
+      />
+      <div className="xkeen-dashboard-body">
+        <DashboardNavigation active={dashboardPanel} core={activeCore} onNavigate={openDashboardPanel} />
+        <main className="xkeen-dashboard-main">
+          {dashboardPanel === 'home' ? (
+            <DashboardHome onNavigate={openDashboardPanel} />
+          ) : dashboardPanel === 'system' ? (
+            <SystemMonitor />
+          ) : dashboardPanel === 'plugins' ? (
+            <Suspense fallback={<div className="xkeen-plugin-empty">Загрузка менеджера плагинов…</div>}>
+              <PluginsPage />
+            </Suspense>
+          ) : dashboardPanel === 'settings' ? (
+            <SettingsPage />
+          ) : (
+            <div className="flex min-h-0 flex-1 flex-col gap-4">
+              <ConfigPanel
+                dashboardPanel={dashboardPanel as WorkspaceSection}
+                editorRef={editorRef}
+                configActionsRef={configActionsRef}
+                onOpenImport={() => openModal('showImportModal')}
+                onOpenXraySubscriptions={() => openModal('showXraySubscriptionsModal')}
+                onOpenImportAmnezia={() => openModal('showImportAmneziaModal')}
+                onOpenTemplate={() => openModal('showTemplateModal')}
+                onOpenManagedXraySubscriptions={() => setSubscriptionsOpen(true)}
+                onOpenGeoBrowse={() => openModal('showGeoBrowseModal')}
+                onOpenGeoScan={() => openModal('showGeoScanModal')}
+                onOpenRouteTest={() => openModal('showRouteTestModal')}
+                onOpenBackups={() => openModal('showBackupsModal')}
+                onRefreshConfigs={() => loadConfigs(undefined, false, true)}
+              />
+            </div>
+          )}
+        </main>
+      </div>
+      {mountSubscriptions && (
+        <ManagedXraySubscriptions open={subscriptionsOpen} onClose={() => setSubscriptionsOpen(false)} onImport={importXraySubscription} />
       )}
       <ModalManager
         onSwitchCore={switchCore}
-        onInstalled={onInstalled}
         onGenerate={generateConfig}
         onAddToConfig={addToConfig}
         onReplace={onReplace}
         onImportTemplate={importTemplate}
-        openModal={openModal}
       />
     </div>
   )
 }
 
-type AuthState = 'loading' | 'login' | 'setup' | 'authenticated'
-
 export default function App() {
   const [authState, setAuthState] = useState<AuthState>('loading')
+  const [currentPassword, setCurrentPassword] = useState('')
   const theme = useSettings((s) => s.theme)
   const emojiFont = useSettings((s) => s.emojiFont)
+  const themeAccent = useSettings((s) => s.themeAccent)
+  const themeScale = useSettings((s) => s.themeScale)
+  const themeRadius = useSettings((s) => s.themeRadius)
+  const themeContrast = useSettings((s) => s.themeContrast)
+  const themeMotion = useSettings((s) => s.themeMotion)
 
   useThemeMode(theme)
   useEmojiFont(emojiFont)
+  useThemePreferences(themeAccent, themeScale, themeRadius, themeContrast, themeMotion)
 
-  useEffect(() => {
-    fetch('/api/auth/login')
+  const refreshAuthState = useCallback((password = '') => {
+    return fetch('/api/auth/login', { credentials: 'same-origin' })
       .then((r) => r.json())
       .then((data) => {
-        if (!data.enabled || data.authenticated) setAuthState('authenticated')
-        else if (!data.has_password) setAuthState('setup')
-        else setAuthState('login')
+        const nextState = resolveAuthState(data)
+        if (nextState === 'change') {
+          setCurrentPassword(password)
+        }
+        setAuthState(nextState)
       })
       .catch(() => setAuthState('login'))
+  }, [])
+
+  useEffect(() => {
+    void refreshAuthState()
+  }, [refreshAuthState])
+
+  useEffect(() => {
+    const requireAuth = () => setAuthState('login')
+    window.addEventListener('xkeen:auth-required', requireAuth)
+    return () => window.removeEventListener('xkeen:auth-required', requireAuth)
   }, [])
 
   const handleLogout = useCallback(async () => {
@@ -760,17 +751,28 @@ export default function App() {
   if (authState === 'loading') return null
 
   return (
-    <AnimatePresence mode="wait">
-      {authState === 'login' || authState === 'setup' ? (
+    <Toaster>
+      <AnimatePresence mode="wait">
+      {authState === 'login' || authState === 'setup' || authState === 'change' ? (
         <motion.div key="login" initial={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.25 }}>
-          <LoginForm mode={authState} onAuth={() => setAuthState('authenticated')} />
-          <Toaster />
+          <LoginForm
+            mode={authState}
+            initialCurrentPassword={authState === 'change' ? currentPassword : ''}
+            onAuth={(password) => {
+              if (authState === 'login') void refreshAuthState(password)
+              else {
+                setCurrentPassword('')
+                setAuthState('authenticated')
+              }
+            }}
+          />
         </motion.div>
       ) : (
         <motion.div key="app" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.25 }}>
           <AppContent onLogout={handleLogout} />
         </motion.div>
       )}
-    </AnimatePresence>
+      </AnimatePresence>
+    </Toaster>
   )
 }

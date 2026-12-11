@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "test": "node --test test/*.test.mjs tests/*.test.mjs",
     "lint": "eslint .",
     "format": "prettier . -w",
     "preview": "vite preview"

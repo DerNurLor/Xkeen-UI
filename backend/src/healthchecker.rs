@@ -122,6 +122,17 @@ pub struct HealthcheckAllReq {
     pub timeout_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct OutboundCheckResult {
+    pub tag: String,
+    pub success: bool,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Clone)]
 struct PingParams {
     target: Url,
@@ -183,39 +194,48 @@ pub async fn post_healthcheck(
 pub async fn post_healthcheck_all(
     State(state): State<AppState>, Json(request): Json<HealthcheckAllReq>,
 ) -> impl IntoResponse {
-    let params = match resolve_ping_params(&state, request.url.as_deref(), request.timeout_ms) {
-        Ok(params) => params,
-        Err(error) => return Json(serde_json::json!({ "success": false, "error": error })),
-    };
-
-    let _guard = PING_LOCK.lock().await;
-    let results = match ping_all(&request.outbounds, params).await {
+    let results = match check_outbounds(&state, &request.outbounds, request.url.as_deref(), request.timeout_ms).await {
         Ok(results) => results,
         Err(error) => return startup_failure(error),
     };
+    Json(serde_json::json!({ "success": true, "results": results }))
+}
+
+/// Sends a real HTTP(S) request through every supplied Xray outbound and
+/// records the result in the shared ping history. Routing uses this path so
+/// its connectivity probe and the Outbounds screen report identical values.
+pub async fn check_outbounds(
+    state: &AppState, outbounds: &[serde_json::Value], url: Option<&str>, timeout_ms: Option<u64>,
+) -> Result<Vec<OutboundCheckResult>, String> {
+    let params = resolve_ping_params(state, url, timeout_ms)?;
+    let _guard = PING_LOCK.lock().await;
+    let results = ping_all(outbounds, params).await?;
     let mut reply = Vec::with_capacity(results.len());
     for (tag, result) in results {
         match result {
             Ok(measured) => {
                 record_ping_history(&tag, measured.latency_ms, None).await;
-                reply.push(serde_json::json!({
-                    "tag": tag,
-                    "success": true,
-                    "latency_ms": measured.latency_ms,
-                }));
+                reply.push(OutboundCheckResult {
+                    tag,
+                    success: true,
+                    latency_ms: measured.latency_ms,
+                    status: Some(measured.status),
+                    error: None,
+                });
             }
             Err(error) => {
                 record_ping_history(&tag, 0, Some(error.clone())).await;
-                reply.push(serde_json::json!({
-                    "tag": tag,
-                    "success": false,
-                    "latency_ms": 0,
-                    "error": error,
-                }));
+                reply.push(OutboundCheckResult {
+                    tag,
+                    success: false,
+                    latency_ms: 0,
+                    status: None,
+                    error: Some(error),
+                });
             }
         }
     }
-    Json(serde_json::json!({ "success": true, "results": reply }))
+    Ok(reply)
 }
 
 /// Ошибка запуска xray: полный текст — в лог. До фронта доходит только ошибка про сокет,

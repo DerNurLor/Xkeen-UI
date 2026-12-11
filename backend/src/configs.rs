@@ -7,7 +7,8 @@ use axum::response::{IntoResponse, Json};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
@@ -32,6 +33,155 @@ pub struct DeleteReq {
 pub struct RenameReq {
     file: String,
     new_file: String,
+}
+
+#[derive(Deserialize)]
+pub struct ConfigFileQuery {
+    path: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ConfigFileEntry {
+    name: String,
+    path: String,
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct ConfigRoot {
+    name: &'static str,
+    path: &'static str,
+}
+
+const MAX_EDITABLE_FILE_SIZE: u64 = 2 * 1024 * 1024;
+
+fn explorer_roots() -> [ConfigRoot; 2] {
+    [
+        ConfigRoot {
+            name: "Xray",
+            path: XRAY_ROOT_DIR,
+        },
+        ConfigRoot {
+            name: "Xkeen",
+            path: XKEEN_CONF_DIR,
+        },
+    ]
+}
+
+fn is_editable_config_file(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("json")
+            | Some("jsonc")
+            | Some("yaml")
+            | Some("yml")
+            | Some("toml")
+            | Some("conf")
+            | Some("ini")
+            | Some("lst")
+            | Some("txt")
+    )
+}
+
+fn has_unsafe_components(path: &Path) -> bool {
+    !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+}
+
+async fn canonical_explorer_path(path: &Path) -> Result<PathBuf, &'static str> {
+    if has_unsafe_components(path) {
+        return Err("Invalid path");
+    }
+    let canonical = tokio::fs::canonicalize(path).await.map_err(|_| "Path not found")?;
+    for root in [XRAY_ROOT_DIR, XKEEN_CONF_DIR] {
+        if let Ok(canonical_root) = tokio::fs::canonicalize(root).await
+            && canonical.starts_with(canonical_root)
+        {
+            return Ok(canonical);
+        }
+    }
+    Err("Path not allowed")
+}
+
+pub async fn get_config_files(Query(query): Query<ConfigFileQuery>) -> impl IntoResponse {
+    let requested = query.path.as_deref().unwrap_or(XRAY_ROOT_DIR);
+    let path = match canonical_explorer_path(Path::new(requested)).await {
+        Ok(path) => path,
+        Err(error) => return Json(serde_json::json!({ "success": false, "error": error })),
+    };
+    if !path.is_dir() {
+        return Json(serde_json::json!({ "success": false, "error": "Not a directory" }));
+    }
+
+    let mut entries = Vec::new();
+    let mut directory = match tokio::fs::read_dir(&path).await {
+        Ok(directory) => directory,
+        Err(_) => return Json(serde_json::json!({ "success": false, "error": "Read error" })),
+    };
+    while let Ok(Some(entry)) = directory.next_entry().await {
+        let Ok(file_type) = entry.file_type().await else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let entry_path = entry.path();
+        let kind = if file_type.is_dir() {
+            "directory"
+        } else if file_type.is_file() && is_editable_config_file(&entry_path) {
+            "file"
+        } else {
+            continue;
+        };
+        entries.push(ConfigFileEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            path: entry_path.to_string_lossy().into_owned(),
+            kind,
+        });
+    }
+    entries.sort_by(|left, right| {
+        (left.kind != "directory", left.name.to_ascii_lowercase())
+            .cmp(&(right.kind != "directory", right.name.to_ascii_lowercase()))
+    });
+
+    Json(serde_json::json!({
+        "success": true,
+        "path": path,
+        "roots": explorer_roots(),
+        "entries": entries,
+    }))
+}
+
+pub async fn get_config_file(Query(query): Query<ConfigFileQuery>) -> impl IntoResponse {
+    let Some(requested) = query.path else {
+        return Json(serde_json::json!({ "success": false, "error": "Path is required" }));
+    };
+    let path = match canonical_explorer_path(Path::new(&requested)).await {
+        Ok(path) => path,
+        Err(error) => return Json(serde_json::json!({ "success": false, "error": error })),
+    };
+    if !path.is_file() || !is_editable_config_file(&path) {
+        return Json(serde_json::json!({ "success": false, "error": "File type not allowed" }));
+    }
+    if tokio::fs::metadata(&path)
+        .await
+        .is_ok_and(|metadata| metadata.len() > MAX_EDITABLE_FILE_SIZE)
+    {
+        return Json(serde_json::json!({ "success": false, "error": "File is too large" }));
+    }
+    match tokio::fs::read_to_string(&path).await {
+        Ok(content) => Json(serde_json::json!({
+            "success": true,
+            "file": path,
+            "content": content,
+        })),
+        Err(_) => Json(serde_json::json!({ "success": false, "error": "Read error" })),
+    }
 }
 
 async fn collect_configs(paths: &[String], is_mihomo: bool) -> Vec<ConfigItem> {
@@ -138,8 +288,8 @@ pub async fn get_configs(
     Json(serde_json::json!({ "success": true, "configs": core_configs, "hidden_files": hidden_files }))
 }
 
-fn get_allowed_prefixes(state: &AppState, is_lst: bool) -> Vec<String> {
-    if is_lst {
+fn get_allowed_prefixes(state: &AppState, is_xkeen: bool) -> Vec<String> {
+    if is_xkeen {
         return vec![XKEEN_CONF_DIR.to_string()];
     }
     let settings = state.settings.read().unwrap();
@@ -147,7 +297,7 @@ fn get_allowed_prefixes(state: &AppState, is_lst: bool) -> Vec<String> {
     let default_path = if core.name == "mihomo" {
         MIHOMO_CONF_DIR.to_string()
     } else {
-        XRAY_CONF_DIR.to_string()
+        XRAY_ROOT_DIR.to_string()
     };
     let extra = if core.name == "mihomo" {
         settings.append_config_paths.mihomo.clone()
@@ -163,19 +313,29 @@ fn is_path_allowed(file: &str, prefixes: &[String]) -> bool {
     prefixes.iter().any(|prefix| {
         let prefix_path = Path::new(prefix.as_str());
         let file_path = Path::new(file);
-        if prefix_path.is_dir() {
-            file_path.starts_with(prefix_path)
+        let Ok(canonical_prefix) = prefix_path.canonicalize() else {
+            return false;
+        };
+        let canonical_file = if file_path.exists() {
+            file_path.canonicalize().ok()
         } else {
-            file == prefix
-        }
+            file_path.parent().and_then(|parent| {
+                parent
+                    .canonicalize()
+                    .ok()
+                    .and_then(|canonical_parent| file_path.file_name().map(|name| canonical_parent.join(name)))
+            })
+        };
+        canonical_file.is_some_and(|candidate| candidate.starts_with(canonical_prefix))
     })
 }
 
 pub(crate) fn check_access(file: &str, state: &AppState) -> Result<bool, &'static str> {
-    if file.contains("..") {
+    let file_path = Path::new(file);
+    if has_unsafe_components(file_path) || !is_editable_config_file(file_path) {
         return Err("Invalid path");
     }
-    let is_xkeen = file.ends_with(".lst") || (file.ends_with(".json") && file.starts_with(XKEEN_CONF_DIR));
+    let is_xkeen = file_path.starts_with(XKEEN_CONF_DIR);
     let prefixes = get_allowed_prefixes(state, is_xkeen);
     if !is_path_allowed(file, &prefixes) {
         return Err("Path not allowed");
@@ -426,7 +586,99 @@ pub(crate) async fn validate_core(files: &[ConfigReq]) -> Result<(), String> {
 
     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
     combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    if output.status.signal().is_some() && combined.trim().is_empty() {
+        return validate_xray_json_fallback(&sorted);
+    }
     Err(combined)
+}
+
+fn validate_xray_json_fallback(files: &[&ConfigReq]) -> Result<(), String> {
+    let mut documents = Vec::with_capacity(files.len());
+    for file in files {
+        let value: serde_json::Value =
+            serde_json::from_str(&file.content).map_err(|error| format!("{}: {error}", file.file))?;
+        if !value.is_object() {
+            return Err(format!("{}: корень конфигурации должен быть объектом", file.file));
+        }
+        documents.push(value);
+    }
+    let tags = |section: &str| {
+        documents
+            .iter()
+            .flat_map(|document| document[section].as_array().into_iter().flatten())
+            .filter_map(|item| item["tag"].as_str().map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    let inbound_tags = tags("inbounds");
+    let outbound_tags = tags("outbounds");
+    let loopback_inbound_tags = documents
+        .iter()
+        .flat_map(|document| document["outbounds"].as_array().into_iter().flatten())
+        .filter(|outbound| outbound["protocol"].as_str() == Some("loopback"))
+        .filter_map(|outbound| outbound["settings"]["inboundTag"].as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    let balancer_tags = documents
+        .iter()
+        .flat_map(|document| document["routing"]["balancers"].as_array().into_iter().flatten())
+        .filter_map(|item| item["tag"].as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    let exists = |items: &[String], tag: &str| items.iter().any(|item| item == tag);
+    for document in &documents {
+        for rule in document["routing"]["rules"].as_array().into_iter().flatten() {
+            if let Some(tag) = rule["outboundTag"].as_str()
+                && !exists(&outbound_tags, tag)
+            {
+                return Err(format!("Маршрут ссылается на удалённый outbound: {tag}"));
+            }
+            if let Some(tag) = rule["balancerTag"].as_str()
+                && !exists(&balancer_tags, tag)
+            {
+                return Err(format!("Маршрут ссылается на удалённый balancer: {tag}"));
+            }
+            for tag in rule["inboundTag"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+            {
+                if !exists(&inbound_tags, tag) && !exists(&loopback_inbound_tags, tag) {
+                    return Err(format!("Маршрут ссылается на удалённый inbound: {tag}"));
+                }
+            }
+        }
+        for balancer in document["routing"]["balancers"].as_array().into_iter().flatten() {
+            if let Some(tag) = balancer["fallbackTag"].as_str()
+                && !exists(&outbound_tags, tag)
+            {
+                return Err(format!("Балансировщик ссылается на удалённый fallback outbound: {tag}"));
+            }
+            for selector in balancer["selector"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+            {
+                if !outbound_tags.iter().any(|tag| tag.starts_with(selector)) {
+                    return Err(format!(
+                        "Балансировщик ссылается на удалённый сервер или префикс: {selector}"
+                    ));
+                }
+            }
+        }
+        for selector in document["observatory"]["subjectSelector"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+        {
+            if !outbound_tags.iter().any(|tag| tag.starts_with(selector)) {
+                return Err(format!(
+                    "Observatory ссылается на удалённый сервер или префикс: {selector}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Отдаёт слушатель на свободном абстрактном адресе, производном от имени файла:
@@ -652,6 +904,21 @@ async fn apply_mihomo_hot_reload(
 mod tests {
     use super::*;
 
+    #[test]
+    fn explorer_accepts_only_text_config_extensions() {
+        assert!(is_editable_config_file(Path::new("/opt/etc/xray/configs/01.json")));
+        assert!(is_editable_config_file(Path::new("/opt/etc/xkeen/client.lst")));
+        assert!(!is_editable_config_file(Path::new("/opt/etc/xray/dat/geosite.dat")));
+        assert!(!is_editable_config_file(Path::new("/opt/etc/xray/xray")));
+    }
+
+    #[test]
+    fn explorer_rejects_relative_and_parent_paths() {
+        assert!(!has_unsafe_components(Path::new("/etc/passwd")));
+        assert!(has_unsafe_components(Path::new("../etc/passwd")));
+        assert!(has_unsafe_components(Path::new("/opt/etc/xray/../../etc/passwd")));
+    }
+
     fn req(file: &str, content: &str) -> ConfigReq {
         ConfigReq {
             file: file.to_string(),
@@ -751,6 +1018,59 @@ mod tests {
     async fn no_validatable_files_is_ok() {
         let files = vec![req("/opt/etc/xray/notes.lst", "runtime")];
         assert_eq!(validate_core(&files).await, Ok(()));
+    }
+
+    #[test]
+    fn fallback_accepts_consistent_split_config() {
+        let files = [
+            req(
+                "/opt/etc/xray/03_inbounds.json",
+                r#"{"inbounds":[{"tag":"redirect","protocol":"tunnel"}]}"#,
+            ),
+            req(
+                "/opt/etc/xray/04_outbounds.json",
+                r#"{"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"VPN · NL","protocol":"vless"}]}"#,
+            ),
+            req(
+                "/opt/etc/xray/05_routing.json",
+                r#"{"observatory":{"subjectSelector":["VPN ·"]},"routing":{"balancers":[{"tag":"auto","selector":["VPN ·"]}],"rules":[{"inboundTag":["redirect"],"balancerTag":"auto"}]}}"#,
+            ),
+        ];
+        let refs = files.iter().collect::<Vec<_>>();
+        assert_eq!(validate_xray_json_fallback(&refs), Ok(()));
+    }
+
+    #[test]
+    fn fallback_reports_removed_outbound_selector() {
+        let files = [
+            req(
+                "/opt/etc/xray/04_outbounds.json",
+                r#"{"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#,
+            ),
+            req(
+                "/opt/etc/xray/05_routing.json",
+                r#"{"observatory":{"subjectSelector":["vless-reality"]},"routing":{"balancers":[{"tag":"auto","selector":["vless-reality"]}]}}"#,
+            ),
+        ];
+        let refs = files.iter().collect::<Vec<_>>();
+        let error = validate_xray_json_fallback(&refs).unwrap_err();
+        assert!(error.contains("vless-reality"));
+    }
+
+    #[test]
+    fn fallback_accepts_loopback_failover_chain() {
+        let files = [
+            req(
+                "/opt/etc/xray/04_outbounds.json",
+                r#"{"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"},{"tag":"VPN · NL","protocol":"vless"},{"tag":"VPN · DE","protocol":"vless"}]}"#,
+            ),
+            req(
+                "/opt/etc/xray/05_routing.json",
+                r#"{"outbounds":[{"tag":"xkeen-ui:r:fallback:0","protocol":"loopback","settings":{"inboundTag":"xkeen-ui:r:fallback:0"}}],"routing":{"balancers":[{"tag":"xkeen-ui:r","selector":["VPN · NL"],"fallbackTag":"xkeen-ui:r:fallback:0"},{"tag":"xkeen-ui:r:priority:2","selector":["VPN · DE"],"fallbackTag":"block"}],"rules":[{"inboundTag":["xkeen-ui:r:fallback:0"],"balancerTag":"xkeen-ui:r:priority:2"}]}}"#,
+            ),
+        ];
+        let refs = files.iter().collect::<Vec<_>>();
+        assert_eq!(validate_xray_json_fallback(&refs), Ok(()));
     }
 
     // Сокет называется по файлу: читаемый basename, а не индексы.

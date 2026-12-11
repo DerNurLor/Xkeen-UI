@@ -138,10 +138,6 @@ export function useWebSocket(onMessage: WsMessageHandler) {
   return { switchFile, applyFilter, clearLog, reload }
 }
 
-export function useUpdateWebSocket(onMessage: WsMessageHandler, enabled: boolean) {
-  useReconnectingSocket(() => '/ws/updater', onMessage, enabled)
-}
-
 export function useExecWebSocket(onMessage: WsMessageHandler, enabled: boolean) {
   useReconnectingSocket(() => '/ws/exec', onMessage, enabled)
 }
