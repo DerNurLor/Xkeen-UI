@@ -35,19 +35,31 @@
 
 ## ⚡ Быстрый старт
 
-Скрипт позволяет установить, обновить или удалить панель.
+Скрипт открывает меню установки, обновления и удаления панели. При обновлении сохраняются порт, настройки, подписки и плагины. Если новая панель не запустится или не ответит по HTTP, установщик вернёт предыдущую версию.
 
 ### Стабильная версия
 
 ```sh
-curl https://raw.githubusercontent.com/zxc-rv/XKeen-UI/main/setup.sh | sh
+curl https://raw.githubusercontent.com/DerNurLor/XKeen-UI/main/setup.sh | sh
 ```
 
 ### Бета-версия
 
 ```sh
-curl https://raw.githubusercontent.com/zxc-rv/XKeen-UI/main/setup.sh | sh -s -- beta
+curl https://raw.githubusercontent.com/DerNurLor/XKeen-UI/main/setup.sh | sh -s -- beta
 ```
+
+### Локальная сборка
+
+Поместите бинарник в `/opt/tmp/` под именем `xkeen-ui-mips32le`, `xkeen-ui-mips32` или `xkeen-ui-arm64-v8a` в зависимости от архитектуры Entware. Если рядом лежит одноимённый файл `.sha256`, установщик проверит контрольную сумму.
+
+```sh
+sh setup.sh install --local
+# Для уже установленной панели:
+sh setup.sh update --local
+```
+
+Команда `sh setup.sh --help` показывает действия без интерактивного меню. Удаление сохраняет настройки, журналы и конфигурации Xray/Mihomo и не затрагивает lighttpd.
 
 ## 🌐 Доступ извне
 

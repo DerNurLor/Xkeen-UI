@@ -6,15 +6,22 @@ on:
         description: "Release version (e.g. v1.0.0)"
         required: true
         type: string
+      prerelease:
+        description: "Publish as a pre-release (uncheck for a stable release)"
+        required: true
+        type: boolean
+        default: true
 jobs:
   frontend:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Test installer
+        run: python3 tests/setup_test.py
       - uses: oven-sh/setup-bun@v2
       - name: Build frontend
         working-directory: frontend
-        run: bun install && bun run build
+        run: bun install && bun run test && bun run build
       - uses: actions/upload-artifact@v7
         with:
           name: frontend-dist
@@ -51,9 +58,14 @@ jobs:
           path: frontend/dist
 
       - name: Set version
+        env:
+          RELEASE_TAG: ${{ inputs.version }}
         run: |
-          sed -i 's/^version = .*/version = "${{ inputs.version }}"/' backend/Cargo.toml
-          sed -i 's/version = "v/version = "/' backend/Cargo.toml
+          version="${RELEASE_TAG#v}"
+          case "$version" in
+            ""|*[!0-9A-Za-z.+-]*) echo "Invalid version tag" >&2; exit 1 ;;
+          esac
+          sed -i "s/^version = .*/version = \"$version\"/" backend/Cargo.toml
           cat backend/Cargo.toml
 
       - name: Install Rust
@@ -87,11 +99,15 @@ jobs:
         working-directory: backend
         run: cargo metadata --format-version 1
 
+      - name: Test backend
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        working-directory: backend
+        run: cargo test
+
       - name: Inject frontend dist for cross
         working-directory: backend
         run: |
-          cp -r ../frontend/dist ./dist
-          sed -i 's|\.\./frontend/dist|./dist|' src/frontend_embedder.rs
+          rsync -a --delete ../frontend/dist/ ./dist/
 
       - name: Build binary
         working-directory: backend
@@ -100,11 +116,14 @@ jobs:
         run: |
           cross +${{ matrix.toolchain }} build --release --target ${{ matrix.target }}
           cp target/${{ matrix.target }}/release/xkeen-ui ../xkeen-ui-${{ matrix.name }}
+          (cd .. && sha256sum xkeen-ui-${{ matrix.name }} > xkeen-ui-${{ matrix.name }}.sha256)
 
       - uses: actions/upload-artifact@v7
         with:
           name: xkeen-ui-${{ matrix.name }}
-          path: xkeen-ui-${{ matrix.name }}
+          path: |
+            xkeen-ui-${{ matrix.name }}
+            xkeen-ui-${{ matrix.name }}.sha256
 
   release:
     runs-on: ubuntu-latest
@@ -121,5 +140,5 @@ jobs:
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.version }}
-          prerelease: true
+          prerelease: ${{ inputs.prerelease }}
           files: artifacts/xkeen-ui-*/*
