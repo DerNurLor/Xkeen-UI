@@ -1,5 +1,5 @@
 <div align="center">
-  <img width="128" height="128" src="frontend/src/assets/favicon.png" alt="XKeen UI">
+  <img width="256" height="128" src="frontend/src/assets/favicon.png" alt="XKeen UI">
 
 <h1>XKeen UI</h1>
 
@@ -64,17 +64,3 @@ curl https://raw.githubusercontent.com/zxc-rv/XKeen-UI/main/setup.sh | sh -s -- 
 > За данные последствия автор проекта ответственность не несет.
 <br>
   
-## 🪙 Понравился проект? Поддержи разработку
-
-- [**Cloudtips**](https://pay.cloudtips.ru/p/24b4c4b6)
-
-- Банковская карта: `2204 3203 4161 6409`
-  
-&nbsp;
-
-## 🙏 Благодарности
-
-- [**Skrill0/XKeen**](https://github.com/Skrill0/XKeen)  
-- [**jameszeroX/XKeen**](https://github.com/jameszeroX/XKeen)  
-- [**Anonym-tsk/nfqws-keenetic**](https://github.com/Anonym-tsk/nfqws-keenetic)
-- [**Zephyruso/zashboard**](https://github.com/Zephyruso/zashboard)
