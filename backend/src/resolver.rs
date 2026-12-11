@@ -1,4 +1,3 @@
-use crate::types::UpdateSession;
 use dns_lookup::{AddrInfoHints, getaddrinfo};
 use futures_util::future::select_ok;
 use nix::libc::{AF_INET, AF_INET6, SOCK_STREAM};
@@ -41,9 +40,7 @@ impl std::fmt::Display for ResolveError {
 
 impl std::error::Error for ResolveError {}
 
-pub struct HostResolver {
-    pub session: Option<UpdateSession>,
-}
+pub struct HostResolver;
 
 async fn lookup(host: String, family: i32) -> std::io::Result<Vec<SocketAddr>> {
     tokio::task::spawn_blocking(move || {
@@ -71,7 +68,6 @@ async fn probe(host: String, address: SocketAddr) -> std::io::Result<SocketAddr>
 
 impl Resolve for HostResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let session = self.session.clone();
         Box::pin(async move {
             let host = name.as_str().to_owned();
             let ipv4_only = IPV4_ONLY_DOMAINS
@@ -88,11 +84,6 @@ impl Resolve for HostResolver {
                 (Err(reason), Err(_)) => return Err(ResolveError { host, reason }.into()),
                 (ipv4, ipv6) => ipv4.into_iter().chain(ipv6).flatten().collect(),
             };
-            if let Some(session) = &session {
-                let readable: Vec<String> = addresses.iter().map(|address| address.ip().to_string()).collect();
-                session.log("info", format!("Хост {host} разрешен в [{}]", readable.join(", ")));
-                session.log("info", format!("Установка соединения с {host}..."));
-            }
             if addresses.is_empty() {
                 return Ok(Box::new(addresses.into_iter()) as Addrs);
             }

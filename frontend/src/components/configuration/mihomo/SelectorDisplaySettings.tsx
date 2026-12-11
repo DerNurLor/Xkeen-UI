@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
-import { IconLayoutGrid } from '@tabler/icons-react'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from '@/components/ui/select'
+import { IconLayoutGrid } from '@tabler/icons-react'
+import { useEffect, useState } from 'react'
 
 export type SelectorDisplay = 'standard' | 'columns' | 'tiles' | 'popup'
 const KEY = 'mihomo-selector-display'
@@ -36,11 +36,7 @@ export function SelectorDisplaySettings() {
 
   return (
     <Select value={display} onValueChange={changeDisplay}>
-      <SelectTrigger
-        aria-label="Отображение селекторов"
-        hideIcon
-        className="size-9 justify-center p-2"
-      >
+      <SelectTrigger aria-label="Отображение селекторов" hideIcon className="size-9 justify-center p-2">
         <IconLayoutGrid />
       </SelectTrigger>
       <SelectContent position="popper" align="end" className="w-56">

@@ -8,8 +8,8 @@
  * `listeners` (by `type`) and `tunnels`. Shared sub-objects (TLS, transport, smux, …) are
  * factored into `const`s and spread into the cases that use them to stay DRY.
  */
-import { any, arr, bool, by, map, num, obj, str } from './schema'
 import type { SchemaNode } from './schema'
+import { any, arr, bool, by, map, num, obj, str } from './schema'
 
 // rules/ — the complete rule-type prefix list (used by `rules`, `sub-rules` and `payload`).
 const RULE_TYPES = [

@@ -9,12 +9,15 @@ import { IconArrowRight, IconEye, IconEyeOff, IconLock } from '@tabler/icons-rea
 import { useState } from 'react'
 
 interface LoginFormProps {
-  mode: 'login' | 'setup'
-  onAuth: () => void
+  mode: 'login' | 'setup' | 'change'
+  onAuth: (password?: string) => void
+  initialCurrentPassword?: string
 }
 
-export function LoginForm({ mode, onAuth }: LoginFormProps) {
-  const [password, setPassword] = useState('')
+export function LoginForm({ mode, onAuth, initialCurrentPassword = '' }: LoginFormProps) {
+  const [password, setPassword] = useState(initialCurrentPassword)
+  const [newPassword, setNewPassword] = useState('')
+  const [confirmation, setConfirmation] = useState('')
   const [visible, setVisible] = useState(false)
   const [remember, setRemember] = useState(false)
   const [invalid, setInvalid] = useState(false)
@@ -22,18 +25,27 @@ export function LoginForm({ mode, onAuth }: LoginFormProps) {
 
   const handleSubmit = async (e: React.SyntheticEvent) => {
     e.preventDefault()
-    if (!password) return
+    const requestedPassword = mode === 'change' ? newPassword : password
+    if (!password || !requestedPassword) return
+    if (mode !== 'login' && requestedPassword !== confirmation) {
+      setInvalid(true)
+      showToast('Пароли не совпадают', 'error')
+      return
+    }
     setLoading(true)
     setInvalid(false)
     try {
-      const res = await fetch(mode === 'setup' ? '/api/auth/setup' : '/api/auth/login', {
+      const endpoint = mode === 'setup' ? '/api/auth/setup' : mode === 'change' ? '/api/auth/password' : '/api/auth/login'
+      const body = mode === 'change' ? { current_password: password, new_password: newPassword } : { password, remember }
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password, remember }),
+        body: JSON.stringify(body),
+        credentials: 'same-origin',
       })
       const data = await res.json()
       if (data.success) {
-        onAuth()
+        onAuth(mode === 'login' ? password : undefined)
       } else {
         setInvalid(true)
         showToast(data.error ?? 'Ошибка', 'error')
@@ -54,14 +66,18 @@ export function LoginForm({ mode, onAuth }: LoginFormProps) {
             <h1 className="text-3xl font-semibold">XKeen UI</h1>
           </div>
           <p className="text-muted-foreground pt-1 text-sm text-pretty">
-            {mode === 'setup' ? 'Установите пароль для доступа к панели' : 'Введите пароль для входа'}
+            {mode === 'setup'
+              ? 'Установите пароль для доступа к панели'
+              : mode === 'change'
+                ? 'Смените первоначальный пароль, чтобы продолжить'
+                : 'Введите пароль для входа'}
           </p>
         </div>
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-5">
           <FieldGroup>
             <Field data-invalid={invalid || undefined}>
-              <FieldLabel htmlFor="password">Пароль</FieldLabel>
+              <FieldLabel htmlFor="password">{mode === 'change' ? 'Текущий пароль' : 'Пароль'}</FieldLabel>
               <InputGroup>
                 <InputGroupAddon className="pl-2.5">
                   <InputGroupText className="text-muted-foreground/80">
@@ -72,13 +88,16 @@ export function LoginForm({ mode, onAuth }: LoginFormProps) {
                   id="password"
                   placeholder="Введите пароль..."
                   type={visible ? 'text' : 'password'}
+                  minLength={5}
+                  maxLength={128}
                   value={password}
                   onChange={(e) => {
                     setPassword(e.target.value)
                     setInvalid(false)
                   }}
                   aria-invalid={invalid || undefined}
-                  autoFocus
+                  autoComplete={mode === 'setup' ? 'new-password' : 'current-password'}
+                  autoFocus={!initialCurrentPassword}
                   required
                 />
                 <InputGroupAddon align="inline-end" className="pr-2.5">
@@ -96,6 +115,61 @@ export function LoginForm({ mode, onAuth }: LoginFormProps) {
                 </InputGroupAddon>
               </InputGroup>
             </Field>
+            {mode === 'change' && (
+              <Field data-invalid={invalid || undefined}>
+                <FieldLabel htmlFor="new-password">Новый пароль</FieldLabel>
+                <InputGroup>
+                  <InputGroupAddon className="pl-2.5">
+                    <InputGroupText className="text-muted-foreground/80">
+                      <IconLock size={16} aria-hidden="true" />
+                    </InputGroupText>
+                  </InputGroupAddon>
+                  <InputGroupInput
+                    id="new-password"
+                    placeholder="Новый пароль..."
+                    type={visible ? 'text' : 'password'}
+                    minLength={5}
+                    maxLength={128}
+                    value={newPassword}
+                    onChange={(e) => {
+                      setNewPassword(e.target.value)
+                      setInvalid(false)
+                    }}
+                    aria-invalid={invalid || undefined}
+                    autoComplete="new-password"
+                    autoFocus={Boolean(initialCurrentPassword)}
+                    required
+                  />
+                </InputGroup>
+              </Field>
+            )}
+            {mode !== 'login' && (
+              <Field data-invalid={invalid || undefined}>
+                <FieldLabel htmlFor="password-confirmation">Повторите пароль</FieldLabel>
+                <InputGroup>
+                  <InputGroupAddon className="pl-2.5">
+                    <InputGroupText className="text-muted-foreground/80">
+                      <IconLock size={16} aria-hidden="true" />
+                    </InputGroupText>
+                  </InputGroupAddon>
+                  <InputGroupInput
+                    id="password-confirmation"
+                    placeholder="Повторите пароль..."
+                    type={visible ? 'text' : 'password'}
+                    minLength={5}
+                    maxLength={128}
+                    value={confirmation}
+                    onChange={(e) => {
+                      setConfirmation(e.target.value)
+                      setInvalid(false)
+                    }}
+                    aria-invalid={invalid || undefined}
+                    autoComplete="new-password"
+                    required
+                  />
+                </InputGroup>
+              </Field>
+            )}
           </FieldGroup>
 
           {mode === 'login' && (
@@ -106,7 +180,7 @@ export function LoginForm({ mode, onAuth }: LoginFormProps) {
           )}
 
           <Button type="submit" className="w-full" disabled={loading}>
-            {loading ? '...' : mode === 'setup' ? 'Установить пароль' : 'Войти'}
+            {loading ? '...' : mode === 'setup' ? 'Установить пароль' : mode === 'change' ? 'Сменить пароль' : 'Войти'}
             {!loading && <IconArrowRight size={16} />}
           </Button>
         </form>

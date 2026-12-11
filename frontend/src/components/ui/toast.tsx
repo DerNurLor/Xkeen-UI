@@ -23,9 +23,7 @@ function AlertItem({ alert }: { alert: ToastMessage }) {
     >
       <Alert
         variant={isError ? 'destructive' : 'default'}
-        className={
-          isWarning ? 'relative overflow-hidden text-yellow-600 dark:text-amber-400' : 'relative overflow-hidden'
-        }
+        className={isWarning ? 'relative overflow-hidden text-yellow-600 dark:text-amber-400' : 'relative overflow-hidden'}
       >
         {isError || isWarning ? (
           <IconAlertCircle className={isWarning ? 'size-4.5 text-yellow-600 dark:text-amber-400' : 'size-4.5'} />
@@ -34,25 +32,15 @@ function AlertItem({ alert }: { alert: ToastMessage }) {
         )}
         <AlertTitle className={isWarning ? 'pb-1 text-yellow-600 dark:text-amber-400' : 'pb-1'}>{alert.title}</AlertTitle>
         {alert.body && (
-          <AlertDescription className={isWarning ? 'text-yellow-600/90 dark:text-amber-400/90' : undefined}>
-            {alert.body}
-          </AlertDescription>
+          <AlertDescription className={isWarning ? 'text-yellow-600/90 dark:text-amber-400/90' : undefined}>{alert.body}</AlertDescription>
         )}
         <AlertAction className="flex items-center gap-1">
           {alert.action && (
-            <a
-              href={alert.action.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="rounded-md p-1 opacity-70 hover:opacity-100"
-            >
+            <a href={alert.action.url} target="_blank" rel="noopener noreferrer" className="rounded-md p-1 opacity-70 hover:opacity-100">
               <IconBrandGithub size={18} />
             </a>
           )}
-          <button
-            onClick={() => dispatch({ type: 'REMOVE_TOAST', id: alert.id })}
-            className="rounded-md p-1 opacity-70 hover:opacity-100"
-          >
+          <button onClick={() => dispatch({ type: 'REMOVE_TOAST', id: alert.id })} className="rounded-md p-1 opacity-70 hover:opacity-100">
             <IconX size={18} />
           </button>
         </AlertAction>

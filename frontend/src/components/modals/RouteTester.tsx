@@ -334,7 +334,7 @@ export function RouteTesterModal() {
       try {
         data = bodyText ? (JSON.parse(bodyText) as RouteTestRunResponse) : null
       } catch {
-        data = null
+        // The empty snapshot below is the expected fallback when Mihomo is unavailable.
       }
       if (runIdRef.current !== runId) return
       if (!res.ok || !data || !data.success) {
@@ -370,16 +370,11 @@ export function RouteTesterModal() {
     if (uniqueOutbounds.length === 0) return
     let cancelled = false
     ;(async () => {
-      let data: { proxies?: Record<string, ProxyLite> } | null = null
-      try {
-        data = await clashFetch<{ proxies?: Record<string, ProxyLite> }>(clashApiPort ?? '', 'proxies', {
-          secret: clashApiSecret,
-          unix: clashApiUnix ?? null,
-          retry: false,
-        })
-      } catch {
-        data = null
-      }
+      const data = await clashFetch<{ proxies?: Record<string, ProxyLite> }>(clashApiPort ?? '', 'proxies', {
+        secret: clashApiSecret,
+        unix: clashApiUnix ?? null,
+        retry: false,
+      }).catch(() => null)
       if (cancelled) return
       const proxies = data?.proxies ?? {}
       const next: Record<string, string[]> = {}

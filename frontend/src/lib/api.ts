@@ -42,8 +42,24 @@ export async function apiCall<T = unknown>(
       headers,
       body: !isGet ? JSON.stringify(body) : undefined,
       signal: controller?.signal,
+      credentials: 'same-origin',
     })
-    return (await res.json()) as T
+    const bodyText = await res.text()
+    let data: any = null
+    try {
+      data = bodyText ? JSON.parse(bodyText) : null
+    } catch {
+      data = null
+    }
+    if (res.status === 401) {
+      window.dispatchEvent(new Event('xkeen:auth-required'))
+      throw new Error('Сессия истекла. Войдите снова.')
+    }
+    if (!res.ok) {
+      throw new Error(data?.error || bodyText.trim() || `${res.status} ${res.statusText}`)
+    }
+    if (data === null) throw new Error('Сервер вернул некорректный ответ')
+    return data as T
   } finally {
     if (timer) clearTimeout(timer)
   }

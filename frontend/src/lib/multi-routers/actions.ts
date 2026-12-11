@@ -1,5 +1,5 @@
 import { apiCall, fanOutRouters, type FanOutResult } from '../api'
-import { LOCAL_ROUTER_ID, type RemoteRouter, isRouterSelectable, routerId, routerLabel } from './model'
+import { isRouterSelectable, LOCAL_ROUTER_ID, routerId, routerLabel, type RemoteRouter } from './model'
 import { getBaseUrlForId, useRoutersStore } from './store'
 
 export const REMOTE_AUTH_UNSUPPORTED =
@@ -34,9 +34,7 @@ export async function isRemoteAuthEnabled(baseUrl: string | null): Promise<boole
   }
 }
 
-export async function filterAuthBlockedTargets(
-  targetIds: string[]
-): Promise<{ allowed: string[]; blocked: string[] }> {
+export async function filterAuthBlockedTargets(targetIds: string[]): Promise<{ allowed: string[]; blocked: string[] }> {
   const allowed: string[] = []
   const blocked: string[] = []
   await Promise.all(

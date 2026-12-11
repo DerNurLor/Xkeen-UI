@@ -1,11 +1,18 @@
 use crate::types::*;
 use axum::extract::State;
 use axum::response::{IntoResponse, Json};
+use std::os::unix::fs::PermissionsExt;
 
 pub async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
     let s = state.settings.read().unwrap();
+    let token_hint = if s.telegram_bot.token.is_empty() {
+        String::new()
+    } else {
+        let prefix = s.telegram_bot.token.split(':').next().unwrap_or_default();
+        format!("{}••••", prefix.chars().take(6).collect::<String>())
+    };
     Json(
-        serde_json::json!({ "success": true, "gui": s.gui, "updater": s.updater, "log": s.log, "clash_api": s.clash_api, "auth": { "enabled": s.auth.enabled }, "plugins": s.plugins, "ui": s.ui, "config_history": s.config_history }),
+        serde_json::json!({ "success": true, "gui": s.gui, "log": s.log, "clash_api": s.clash_api, "append_config_paths": s.append_config_paths, "auth": { "enabled": s.auth.enabled }, "plugins": s.plugins, "ui": s.ui, "config_history": s.config_history, "reboot_schedule": s.reboot_schedule, "telegram_bot": { "enabled": s.telegram_bot.enabled, "token_configured": !s.telegram_bot.token.is_empty(), "token_hint": token_hint, "allowed_chat_ids": s.telegram_bot.allowed_chat_ids, "panel_url": s.telegram_bot.panel_url, "route_mode": s.telegram_bot.route_mode, "subscription_id": s.telegram_bot.subscription_id, "server_tag": s.telegram_bot.server_tag, "notify_service_events": s.telegram_bot.notify_service_events } }),
     )
 }
 
@@ -18,6 +25,11 @@ pub async fn patch_settings(State(state): State<AppState>, Json(patch): Json<ser
         .unwrap_or(serde_json::json!({}));
 
     let patch_sets_tz = patch.get("log").and_then(|l| l.get("timezone")).is_some();
+    let patch_enables_auth = patch
+        .get("auth")
+        .and_then(|auth| auth.get("enabled"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
 
     json_merge(&mut file_json, patch);
 
@@ -34,12 +46,23 @@ pub async fn patch_settings(State(state): State<AppState>, Json(patch): Json<ser
         Err(e) => return Json(serde_json::json!({"success": false, "error": e.to_string()})),
     };
 
+    if patch_enables_auth && settings.auth.password_hash.is_none() {
+        return Json(serde_json::json!({
+            "success": false,
+            "error": "Сначала установите пароль, затем включите авторизацию"
+        }));
+    }
+
     if settings.log.timezone < -12 || settings.log.timezone > 14 {
         return Json(serde_json::json!({"success": false, "error": "Неверный часовой пояс"}));
     }
     if settings.config_history.max_snapshots > MAX_CONFIG_HISTORY_SNAPSHOTS {
         return Json(serde_json::json!({"success": false, "error": "Количество снимков должно быть от 0 до 100"}));
     }
+    if let Err(error) = crate::scheduled_reboot::validate(&mut settings.reboot_schedule) {
+        return Json(serde_json::json!({"success": false, "error": error}));
+    }
+    file_json["reboot_schedule"] = serde_json::to_value(&settings.reboot_schedule).unwrap_or_default();
     settings.clash_api.ping_url = settings.clash_api.ping_url.trim().to_string();
     if settings.clash_api.ping_url.is_empty() {
         return Json(serde_json::json!({"success": false, "error": "URL пинг-теста не может быть пустым"}));
@@ -50,29 +73,10 @@ pub async fn patch_settings(State(state): State<AppState>, Json(patch): Json<ser
     if let Err(e) = settings.validate_plugins() {
         return Json(serde_json::json!({"success": false, "error": e}));
     }
-    for (name, url) in [("Xray", &settings.updater.xray_repo), ("Mihomo", &settings.updater.mihomo_repo)] {
-        if url.trim().is_empty() {
-            return Json(
-                serde_json::json!({"success": false, "error": format!("URL репозитория {} не может быть пустым", name)}),
-            );
-        }
-        if !crate::updater::valid_repo_url(url) {
-            return Json(
-                serde_json::json!({"success": false, "error": format!("Некорректный URL репозитория {}", name)}),
-            );
-        }
+    if let Err(e) = settings.validate_telegram_bot() {
+        return Json(serde_json::json!({"success": false, "error": e}));
     }
-    if settings.updater.auto_check_ui > MAX_CHECK_INTERVAL_HOURS
-        || settings.updater.auto_check_core > MAX_CHECK_INTERVAL_HOURS
-    {
-        return Json(
-            serde_json::json!({"success": false, "error": format!("Интервал автопроверки: 0–{} ч", MAX_CHECK_INTERVAL_HOURS)}),
-        );
-    }
-    file_json["updater"]["auto_check_ui"] = settings.updater.auto_check_ui.into();
-    file_json["updater"]["auto_check_core"] = settings.updater.auto_check_core.into();
     file_json["config_history"]["max_snapshots"] = settings.config_history.max_snapshots.into();
-    settings.normalize_proxies();
     settings.ui.hidden_files = {
         let mut seen = std::collections::HashSet::new();
         settings
@@ -94,10 +98,15 @@ pub async fn patch_settings(State(state): State<AppState>, Json(patch): Json<ser
     let serialized = serde_json::to_string_pretty(&file_json).unwrap();
     let tmp = format!("{}.tmp", APP_CONFIG);
     match tokio::fs::write(&tmp, &serialized).await {
-        Ok(_) => match tokio::fs::rename(&tmp, APP_CONFIG).await {
-            Ok(_) => Json(serde_json::json!({"success": true})),
-            Err(e) => Json(serde_json::json!({"success": false, "error": e.to_string()})),
-        },
+        Ok(_) => {
+            if let Err(e) = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await {
+                return Json(serde_json::json!({"success": false, "error": e.to_string()}));
+            }
+            match tokio::fs::rename(&tmp, APP_CONFIG).await {
+                Ok(_) => Json(serde_json::json!({"success": true})),
+                Err(e) => Json(serde_json::json!({"success": false, "error": e.to_string()})),
+            }
+        }
         Err(e) => Json(serde_json::json!({"success": false, "error": e.to_string()})),
     }
 }

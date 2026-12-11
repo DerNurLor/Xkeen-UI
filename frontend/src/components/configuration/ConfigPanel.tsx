@@ -16,8 +16,8 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import {
-  IconBox,
   IconBoltFilled,
+  IconBox,
   IconCheck,
   IconChevronDown,
   IconChevronUp,
@@ -41,40 +41,46 @@ import {
   IconX,
 } from '@tabler/icons-react'
 import * as jsyaml from 'js-yaml'
-import { useCallback, useEffect, useMemo, useRef, useState, memo } from 'react'
+import { parse as parseJsonc } from 'jsonc-parser'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiCall, capitalize, clashFetch, getFileLanguage } from '../../lib/api'
 import { saveConfigRevision, supportsConfigHistory } from '../../lib/config-history'
 import { LazyBoundary, lazyLoad, useLazyMount } from '../../lib/loader'
 import {
+  filterAuthBlockedTargets,
+  REMOTE_AUTH_UNSUPPORTED,
   runMassTask,
   summarizeFanOut,
   targetLabel,
-  filterAuthBlockedTargets,
-  REMOTE_AUTH_UNSUPPORTED,
 } from '../../lib/multi-routers/actions'
 import { LOCAL_ROUTER_ID } from '../../lib/multi-routers/model'
 import { useRoutersStore } from '../../lib/multi-routers/store'
 import { syncClashApiPort, useAppContext, useConnectionsSync, useModalContext, useSettings } from '../../lib/store'
 import type { Config } from '../../lib/types'
 import { cn } from '../../lib/utils'
-import { parse as parseJsonc } from 'jsonc-parser'
+import type { WorkspaceSection } from '../dashboard/types'
 import { MassConfirmDialog } from '../log/multi-routers/MassConfirmDialog'
 import { BackupsModal } from '../modals/Backups'
 import { ConfigHistoryView } from '../modals/ConfigHistory'
 import { ProvidersModal } from '../modals/Providers'
+import { XraySubscriptionsPanel } from '../modals/XraySubscriptions'
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from '../ui/context-menu'
 import { InputGroup, InputGroupAddon, InputGroupInput, InputGroupText } from '../ui/input-group'
+import { Kbd } from '../ui/kbd'
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover'
 import type { CodeMirrorRef } from './CodeMirror'
+import { ConfigFileExplorer } from './ConfigFileExplorer'
+import { FirewallPanel } from './FirewallPanel'
+import { DnsPanel } from './mihomo/DnsPanel'
+import { SelectorDisplaySettings } from './mihomo/SelectorDisplaySettings'
+import { XrayRoutingPanel } from './xray/XrayRouting'
 
 const GuiRouting = lazyLoad(() => import('./xray/GuiRouting'), 'GuiRouting')
 const GuiLog = lazyLoad(() => import('./xray/GuiLog'), 'GuiLog')
 const GuiOutbounds = lazyLoad(() => import('./xray/GuiOutbounds'), 'GuiOutbounds')
+const XrayConnectionsPanel = lazyLoad(() => import('./xray/XrayConnections'), 'XrayConnectionsPanel')
 const ConnectionsPanel = lazyLoad(() => import('./mihomo/Connections'), 'ConnectionsPanel')
 const SelectorsPanel = lazyLoad(() => import('./mihomo/Selectors'), 'SelectorsPanel')
-import { DnsPanel } from './mihomo/DnsPanel'
-import { SelectorDisplaySettings } from './mihomo/SelectorDisplaySettings'
-import { Kbd } from '../ui/kbd'
 const CodeMirrorEditorLazy = lazyLoad(() => import('./CodeMirror'), 'CodeMirrorEditor')
 
 const BackupsModalContainer = memo(function BackupsModalContainer({ onRefreshConfigs }: { onRefreshConfigs: () => Promise<unknown> }) {
@@ -112,7 +118,9 @@ const TOGGLE_ALL_SELECTORS_EVENT = 'mihomo:toggle-all-selectors'
 const SHOW_HIDDEN_SELECTORS_KEY = 'showHiddenSelectors'
 
 interface Props {
+  dashboardPanel?: WorkspaceSection
   onOpenImport: () => void
+  onOpenXraySubscriptions: () => void
   onOpenImportAmnezia: () => void
   onOpenTemplate: () => void
   onOpenGeoScan: () => void
@@ -139,7 +147,15 @@ type DialogState =
   | { type: 'delete'; file: string }
   | null
 
-function ConfigTab({ config, currentCore, showToast, onRefreshConfigs, onHideFile, onOpenHistory, withContextMenu = false }: ConfigTabProps) {
+function ConfigTab({
+  config,
+  currentCore,
+  showToast,
+  onRefreshConfigs,
+  onHideFile,
+  onOpenHistory,
+  withContextMenu = false,
+}: ConfigTabProps) {
   const [dialogData, setDialogData] = useState<DialogState>(null)
   const [popoverOpen, setPopoverOpen] = useState(false)
 
@@ -322,7 +338,9 @@ function ConfigTab({ config, currentCore, showToast, onRefreshConfigs, onHideFil
 }
 
 export function ConfigPanel({
+  dashboardPanel,
   onOpenImport,
+  onOpenXraySubscriptions,
   onOpenImportAmnezia,
   onOpenTemplate,
   onOpenGeoScan,
@@ -370,8 +388,17 @@ export function ConfigPanel({
 
   const [isEditorMounted, setIsEditorMounted] = useState(false)
 
-  const [activePanel, setActivePanel] = useState<'selectors' | 'connections' | 'config' | 'dns'>('selectors')
+  const [activePanel, setActivePanel] = useState<'selectors' | 'connections' | 'config' | 'dns' | 'subscriptions' | 'routing' | 'firewall'>(
+    'selectors'
+  )
   const [mountedPanels, setMountedPanels] = useState<Set<string>>(() => new Set(['selectors']))
+
+  useEffect(() => {
+    if (!dashboardPanel) return
+    setActivePanel(dashboardPanel)
+    setMountedPanels((prev) => (prev.has(dashboardPanel) ? prev : new Set([...prev, dashboardPanel])))
+    if (dashboardPanel !== 'config') setConfigHistoryFile(null)
+  }, [dashboardPanel])
   const [mode, setMode] = useState<ClashMode>('rule')
   const [allSelectorsCollapsed, setAllSelectorsCollapsed] = useState(false)
   const [showHiddenSelectors, setShowHiddenSelectors] = useState<boolean>(() => {
@@ -384,7 +411,15 @@ export function ConfigPanel({
   const [providersModalKind, setProvidersModalKind] = useState<ProvidersModalKind | null>(null)
   const [isProvidersModalOpen, setIsProvidersModalOpen] = useState(false)
   const mountProvidersModal = useLazyMount(isProvidersModalOpen)
-  const currentPanel = isRunning ? activePanel : 'config'
+  const currentPanel = isCoreMihomo
+    ? isRunning
+      ? activePanel === 'subscriptions'
+        ? 'config'
+        : activePanel
+      : 'config'
+    : activePanel === 'subscriptions' || activePanel === 'routing' || activePanel === 'firewall' || activePanel === 'connections'
+      ? activePanel
+      : 'config'
   const [massConfirm, setMassConfirm] = useState<{
     title: string
     description: string
@@ -591,6 +626,42 @@ export function ConfigPanel({
     [saveViewState]
   )
 
+  const openExplorerFile = useCallback(
+    async (path: string) => {
+      const existingIndex = configsRef.current.findIndex((config) => config.file === path)
+      if (existingIndex >= 0) {
+        switchTab(existingIndex)
+        return
+      }
+
+      const currentCfg = configsRef.current[activeIndexRef.current]
+      if (currentCfg) saveViewState(currentCfg.file, currentCfg.isDirty)
+      const result = await apiCall<{ success: boolean; error?: string; file?: string; content?: string }>(
+        'GET',
+        `config-file?path=${encodeURIComponent(path)}`
+      )
+      if (!result.success || !result.file || result.content === undefined) {
+        showToast(`Ошибка: ${result.error || 'не удалось открыть файл'}`, 'error')
+        return
+      }
+      const config: Config = {
+        file: result.file,
+        content: result.content,
+        savedContent: result.content,
+        isDirty: false,
+      }
+      const nextConfigs = [...configsRef.current, config]
+      configsRef.current = nextConfigs
+      dispatch({ type: 'SET_CONFIGS', configs: nextConfigs })
+      setActiveConfigFile(config.file)
+      localStorage.setItem('lastSelectedTab', config.file)
+      loadConfigIntoEditor(config)
+    },
+    [dispatch, loadConfigIntoEditor, saveViewState, showToast, switchTab]
+  )
+
+  const showExplorerError = useCallback((message: string) => showToast(`Ошибка: ${message}`, 'error'), [showToast])
+
   useEffect(() => {
     configActionsRef.current = { switchTab, getActiveIndex: () => activeIndexRef.current }
   }, [configActionsRef, switchTab])
@@ -687,12 +758,7 @@ export function ConfigPanel({
       : 'hardRestart'
   }
 
-  async function applyToHost(
-    baseUrl: string | null,
-    cfg: Config,
-    content: string,
-    onHistoryError: (message: string) => void
-  ) {
+  async function applyToHost(baseUrl: string | null, cfg: Config, content: string, onHistoryError: (message: string) => void) {
     let core = currentCore
     if (baseUrl) {
       try {
@@ -902,6 +968,9 @@ export function ConfigPanel({
   }, [guiOutbounds, fileForGui, contentForGui, isRoutingGui, isLogGui])
 
   const isAnyGui = isRoutingGui || isLogGui || isOutboundsGui
+  const isStandaloneWorkspace =
+    currentCore === 'xray' &&
+    (currentPanel === 'subscriptions' || currentPanel === 'routing' || currentPanel === 'connections' || currentPanel === 'firewall')
 
   const coreConfigs = configs.filter((c) => !isXkeenFile(c.file) && !hiddenConfigFiles.includes(c.file))
   const xkeenConfigs = configs.filter((c) => isXkeenFile(c.file) && !hiddenConfigFiles.includes(c.file))
@@ -974,7 +1043,12 @@ export function ConfigPanel({
   return (
     <TooltipProvider delayDuration={700} timeout={0}>
       <>
-        <div className="border-border bg-card relative flex flex-col overflow-hidden rounded-xl border md:min-h-0 md:flex-1">
+        <div
+          className={cn(
+            'relative flex flex-col overflow-hidden md:min-h-0 md:flex-1',
+            isStandaloneWorkspace ? 'xkeen-workspace-shell' : 'border-border bg-card rounded-xl border'
+          )}
+        >
           {configHistoryFile && (
             <div className="absolute inset-0 z-20 flex min-h-0 flex-col">
               <ConfigHistoryView
@@ -986,39 +1060,28 @@ export function ConfigPanel({
               />
             </div>
           )}
-          <div className={cn('flex shrink-0 flex-col gap-2 px-3 pt-3 sm:px-4 sm:pt-4 md:flex-row md:items-start')}>
+          <div
+            className={cn(
+              'flex shrink-0 flex-col gap-2 px-3 pt-3 sm:px-4 sm:pt-4 md:flex-row md:items-start',
+              isStandaloneWorkspace && 'xkeen-workspace-heading px-0 pt-0 sm:px-0 sm:pt-0'
+            )}
+          >
             <div className="flex min-w-0 shrink-0 items-center gap-2">
-              {isMihomo ? (
-                <div className="min-w-0 scrollbar-none overflow-x-auto md:overflow-x-visible [&::-webkit-scrollbar]:hidden">
-                  <Tabs
-                    value={currentPanel}
-                    onValueChange={(value) => {
-                      const panel = value as 'config' | 'selectors' | 'connections' | 'dns'
-                      setActivePanel(panel)
-                      if (panel !== 'config') setConfigHistoryFile(null)
-                      setMountedPanels((prev) => (prev.has(panel) ? prev : new Set([...prev, panel])))
-                    }}
-                    className="w-max flex-row!"
-                  >
-                    <TabsList variant="line" className="mb-2 w-max shrink-0 gap-3 p-0 whitespace-nowrap md:mb-0">
-                      <TabsTrigger value="selectors" className="p-0 text-sm font-semibold md:text-lg" disabled={!isRunning}>
-                        Селекторы
-                      </TabsTrigger>
-                      <TabsTrigger value="connections" className="p-0 text-sm font-semibold md:text-lg" disabled={!isRunning}>
-                        Соединения
-                      </TabsTrigger>
-                      <TabsTrigger value="dns" className="p-0 text-sm font-semibold md:text-lg">
-                        DNS
-                      </TabsTrigger>
-                      <TabsTrigger value="config" className="p-0 text-sm font-semibold md:text-lg">
-                        Конфигурация
-                      </TabsTrigger>
-                    </TabsList>
-                  </Tabs>
-                </div>
-              ) : (
-                <h2 className="shrink-0 text-lg font-semibold select-none">Конфигурация</h2>
-              )}
+              <div>
+                <h2 className="shrink-0 text-lg font-semibold select-none">
+                  {
+                    {
+                      selectors: 'Селекторы',
+                      connections: 'Соединения',
+                      dns: 'DNS',
+                      config: 'Конфигурация',
+                      subscriptions: 'Подписки',
+                      routing: 'Маршрутизация',
+                      firewall: 'Фаервол',
+                    }[currentPanel]
+                  }
+                </h2>
+              </div>
             </div>
 
             {isMihomo && currentPanel === 'connections' && (
@@ -1102,7 +1165,7 @@ export function ConfigPanel({
               </div>
             )}
 
-            {(!isMihomo || currentPanel === 'config') && (
+            {currentPanel === 'config' && currentCore !== 'xray' && (
               <div className="scrollbar-none overflow-x-auto overflow-y-hidden [-ms-overflow-style:none] md:ml-auto [&::-webkit-scrollbar]:hidden">
                 {isConfigsLoading ? (
                   <div className="flex gap-2">
@@ -1153,17 +1216,32 @@ export function ConfigPanel({
                 )}
               </div>
             )}
+            {currentPanel === 'config' && currentCore === 'xray' && activeConfig && (
+              <div className="text-muted-foreground ml-auto hidden min-w-0 items-center gap-1 text-xs md:flex" title={activeConfig.file}>
+                <IconFileText size={15} className="shrink-0" />
+                <span className="max-w-96 truncate">{activeConfig.file}</span>
+              </div>
+            )}
           </div>
 
           <div className="relative min-h-175! md:min-h-0 md:flex-1">
+            {currentCore === 'xray' && currentPanel === 'config' && (
+              <ConfigFileExplorer activeFile={activeConfig?.file} onOpenFile={openExplorerFile} onError={showExplorerError} />
+            )}
             {isEditorMounted && activeConfig && isRoutingGui && (
-              <GuiRouting editorRef={editorRef} configs={configs} activeConfigIndex={activeConfigIndex} />
+              <div className="absolute inset-y-0 right-0 left-56 md:left-64">
+                <GuiRouting editorRef={editorRef} configs={configs} activeConfigIndex={activeConfigIndex} />
+              </div>
             )}
             {isEditorMounted && activeConfig && isLogGui && (
-              <GuiLog editorRef={editorRef} configs={configs} activeConfigIndex={activeConfigIndex} />
+              <div className="absolute inset-y-0 right-0 left-56 md:left-64">
+                <GuiLog editorRef={editorRef} configs={configs} activeConfigIndex={activeConfigIndex} />
+              </div>
             )}
             {isEditorMounted && activeConfig && isOutboundsGui && (
-              <GuiOutbounds editorRef={editorRef} configs={configs} activeConfigIndex={activeConfigIndex} />
+              <div className="absolute inset-y-0 right-0 left-56 md:left-64">
+                <GuiOutbounds editorRef={editorRef} configs={configs} activeConfigIndex={activeConfigIndex} />
+              </div>
             )}
 
             {isMihomo && (
@@ -1203,12 +1281,44 @@ export function ConfigPanel({
               </>
             )}
 
+            {currentCore === 'xray' && mountedPanels.has('subscriptions') && (
+              <div className={cn('absolute inset-0', currentPanel !== 'subscriptions' && 'hidden')}>
+                <LazyBoundary>
+                  <XraySubscriptionsPanel />
+                </LazyBoundary>
+              </div>
+            )}
+
+            {currentCore === 'xray' && mountedPanels.has('routing') && (
+              <div className={cn('absolute inset-0', currentPanel !== 'routing' && 'hidden')}>
+                <LazyBoundary>
+                  <XrayRoutingPanel />
+                </LazyBoundary>
+              </div>
+            )}
+
+            {currentCore === 'xray' && mountedPanels.has('firewall') && (
+              <div className={cn('absolute inset-0', currentPanel !== 'firewall' && 'hidden')}>
+                <FirewallPanel />
+              </div>
+            )}
+
+            {currentCore === 'xray' && mountedPanels.has('connections') && (
+              <div className={cn('absolute inset-0', currentPanel !== 'connections' && 'hidden')}>
+                <LazyBoundary>
+                  <XrayConnectionsPanel />
+                </LazyBoundary>
+              </div>
+            )}
+
             {!isConfigsLoading && (!isMihomo || mountedPanels.has('config')) && (
               <div
                 className={cn(
-                  'absolute inset-0',
+                  'xkeen-config-editor-surface absolute inset-y-0 right-0',
+                  currentCore === 'xray' && 'left-56 md:left-64',
+                  currentCore !== 'xray' && 'left-0',
                   isAnyGui && 'pointer-events-none invisible opacity-0',
-                  isMihomo && currentPanel !== 'config' && 'hidden'
+                  currentPanel !== 'config' && 'hidden'
                 )}
               >
                 <CodeMirrorEditorLazy
@@ -1222,7 +1332,7 @@ export function ConfigPanel({
             )}
           </div>
 
-          {(!isMihomo || currentPanel === 'config') && (
+          {currentPanel === 'config' && (
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 px-3 pb-3 sm:px-4 sm:pb-4">
               <div className="min-w-0 text-xs">
                 {isConfigsLoading ? (
@@ -1289,6 +1399,18 @@ export function ConfigPanel({
                         Форматировать файл <Kbd>Shift+Alt+F</Kbd>
                       </TooltipContent>
                     </Tooltip>
+                    {currentCore === 'xray' && (
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <Button variant="outline" onClick={onOpenXraySubscriptions}>
+                              <IconListDetails data-icon="inline-start" /> <span className="hidden sm:inline">Подписки</span>
+                            </Button>
+                          }
+                        />
+                        <TooltipContent>Открыть подписки Xray</TooltipContent>
+                      </Tooltip>
+                    )}
                     <DropdownMenu>
                       <DropdownMenuTrigger
                         render={
@@ -1303,6 +1425,11 @@ export function ConfigPanel({
                           <DropdownMenuItem onClick={onOpenImport}>
                             <IconLink /> Добавить подключение
                           </DropdownMenuItem>
+                          {currentCore === 'xray' && (
+                            <DropdownMenuItem onClick={onOpenXraySubscriptions}>
+                              <IconListDetails /> Подписки Xray
+                            </DropdownMenuItem>
+                          )}
                           {isCoreMihomo && (
                             <DropdownMenuItem onClick={onOpenImportAmnezia}>
                               <IconFileUpload /> Импорт AmneziaWG

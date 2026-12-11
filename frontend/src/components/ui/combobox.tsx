@@ -61,7 +61,7 @@ function ComboboxTrigger({ className, children, ...props }: ComboboxPrimitive.Tr
         // Keep the trigger background stable while the popup is open. The `dark:` variant is
         // required because `dark:hover:*` utilities are emitted after plain `data-*` ones with
         // the same specificity, so they would otherwise win in dark mode.
-        'cursor-default! active:translate-y-0 data-popup-open:bg-input-background! data-popup-open:hover:bg-input-background! dark:data-popup-open:hover:bg-input-background! [&_svg:not([class*=size-])]:size-4',
+        'data-popup-open:bg-input-background! data-popup-open:hover:bg-input-background! dark:data-popup-open:hover:bg-input-background! cursor-default! active:translate-y-0 [&_svg:not([class*=size-])]:size-4',
         className
       )}
       {...props}
@@ -110,9 +110,7 @@ function ComboboxInput({
       <InputGroup
         className={cn(
           fullWidth ? 'w-full' : 'w-auto',
-          open
-            ? 'hover:bg-input-background!'
-            : 'hover:bg-input-background-hover! dark:hover:bg-input-background-hover!',
+          open ? 'hover:bg-input-background!' : 'hover:bg-input-background-hover! dark:hover:bg-input-background-hover!',
           className
         )}
         style={

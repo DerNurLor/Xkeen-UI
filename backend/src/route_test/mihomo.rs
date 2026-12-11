@@ -778,17 +778,20 @@ impl<'a, R: Resolver> EvalState<'a, R> {
                 mode,
                 matcher,
                 geosite_tags,
-                has_ruleset_ref,
+                ruleset_names,
             } => {
-                if *has_ruleset_ref {
-                    self.push_warning(
-                        "dns.fake-ip-filter: записи 'rule-set:' не поддерживаются тестером и игнорируются".into(),
-                    );
-                }
                 let mut should = matcher.matches(domain).is_some();
                 if !should {
                     for tag in geosite_tags {
                         if self.eval_geosite(tag).await == Verdict::Match {
+                            should = true;
+                            break;
+                        }
+                    }
+                }
+                if !should {
+                    for name in ruleset_names {
+                        if self.eval_ruleset(name, false, true).await == Verdict::Match {
                             should = true;
                             break;
                         }
@@ -950,14 +953,14 @@ struct FakeIpFilterRuleLine {
 
 /// `dns.fake-ip-filter`: обычный режим — домен-трай (`+.`/`.`/`*`/точное, тот же синтаксис, что и у
 /// rule-provider behavior `domain`, см. `providers::build_domain_provider`) плюс `geosite:`.
-/// `rule-set:` в фильтре встречается редко и не реализован — см. предупреждение в
-/// `EvalState::fake_ip_should_skip`. `Rules` — режим `dns.fake-ip-filter-mode: rule`.
+/// `rule-set:` использует те же domain/classical providers, что и обычное правило RULE-SET.
+/// `Rules` — режим `dns.fake-ip-filter-mode: rule`.
 enum FakeIpFilter {
     Domains {
         mode: FilterListMode,
         matcher: providers::DomainProvider,
         geosite_tags: Vec<String>,
-        has_ruleset_ref: bool,
+        ruleset_names: Vec<String>,
     },
     Rules(Vec<FakeIpFilterRuleLine>),
 }
@@ -1145,13 +1148,19 @@ fn build_fake_ip_filter(
     };
     let mut plain: Vec<&str> = Vec::new();
     let mut geosite_tags = Vec::new();
-    let mut has_ruleset_ref = false;
+    let mut ruleset_names = Vec::new();
     for line in lines {
         let lower = line.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("geosite:") {
             geosite_tags.extend(rest.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
         } else if lower.starts_with("rule-set:") {
-            has_ruleset_ref = true;
+            ruleset_names.extend(
+                line["rule-set:".len()..]
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string),
+            );
         } else {
             plain.push(line.as_str());
         }
@@ -1161,7 +1170,7 @@ fn build_fake_ip_filter(
         mode,
         matcher,
         geosite_tags,
-        has_ruleset_ref,
+        ruleset_names,
     }
 }
 
@@ -2515,6 +2524,43 @@ rules:
             )
             .await;
         assert_eq!(res_other.outbound.as_deref(), Some("NoResolveHit"));
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_ruleset_uses_domain_provider() {
+        let dir = std::env::temp_dir().join(format!("route-tester-mihomo-fakeip-ruleset-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(dir.join("rules")).await.unwrap();
+        let url = "https://example.com/fake-ip-domain.txt";
+        write(
+            &dir.join("rules"),
+            &format!("{:x}", md5::compute(url)),
+            "+.real-ip.example\n",
+        )
+        .await;
+        let yaml = format!(
+            r#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter:
+    - "rule-set:real-ip-domains"
+rule-providers:
+  real-ip-domains: {{type: http, format: text, behavior: domain, url: {url}}}
+rules:
+  - "IP-CIDR,203.0.113.5/32,NoResolveHit,no-resolve"
+  - "MATCH,DIRECT"
+"#
+        );
+        let engine = from_yaml_str(&yaml, &dir).await.unwrap();
+        let resolver = resolver_with("www.real-ip.example", "203.0.113.5");
+        let res = engine.evaluate(&ctx_domain("www.real-ip.example"), &resolver).await;
+        assert_eq!(res.outbound.as_deref(), Some("NoResolveHit"));
+        assert!(
+            engine
+                .warnings()
+                .iter()
+                .all(|warning| !warning.contains("не поддерживаются"))
+        );
     }
 
     #[tokio::test]

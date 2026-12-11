@@ -3,21 +3,28 @@ mod auth;
 mod backuper;
 mod config_history;
 mod configs;
+mod connections;
 mod controller;
 mod dns;
+mod firewall;
 mod frontend_embedder;
 mod geo;
 mod healthchecker;
 mod logger;
+mod plugins;
 mod provider_inspector;
 mod resolver;
 mod route_test;
+mod scheduled_reboot;
 mod settings;
 mod system;
+mod system_monitor;
+mod telegram_bot;
 mod types;
-mod updater;
 mod version;
 mod websocket;
+mod xray_routing;
+mod xray_subscriptions;
 use crate::logger::{log, ts};
 use crate::types::*;
 use axum::http::StatusCode;
@@ -424,8 +431,6 @@ async fn main() {
         .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
         .and_then(|json| json.get("xkeen")?.get("rci_token")?.as_str().map(String::from));
 
-    let update_session = UpdateSession::new();
-
     let state = AppState {
         core: Arc::new(RwLock::new(detect_core(init_file.as_deref()))),
         settings: Arc::new(RwLock::new(load_settings())),
@@ -434,19 +439,9 @@ async fn main() {
             .user_agent("XKeen-UI")
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(120))
-            .dns_resolver(Arc::new(resolver::HostResolver { session: None }))
+            .dns_resolver(Arc::new(resolver::HostResolver))
             .build()
             .unwrap(),
-        update_client: reqwest::Client::builder()
-            .user_agent("XKeen-UI")
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .dns_resolver(Arc::new(resolver::HostResolver {
-                session: Some(update_session.clone()),
-            }))
-            .build()
-            .unwrap(),
-        update_checker: UpdateChecker::default(),
-        update_session,
         geo_cache,
         log_tx: log_tx_arc,
         log_watcher: Arc::new(tokio::sync::Mutex::new(None)),
@@ -488,6 +483,8 @@ async fn main() {
                 .delete(configs::delete_config)
                 .patch(configs::patch_config),
         )
+        .route("/api/config-files", get(configs::get_config_files))
+        .route("/api/config-file", get(configs::get_config_file))
         .route(
             "/api/configs/history",
             get(config_history::get_config_history)
@@ -510,9 +507,67 @@ async fn main() {
             "/api/settings",
             get(settings::get_settings).patch(settings::patch_settings),
         )
+        .route("/api/plugins", get(plugins::get_plugins).post(plugins::post_plugin))
+        .route("/api/plugins/schema", get(plugins::get_plugin_schema))
+        .route("/api/plugins/templates", get(plugins::get_plugin_templates))
+        .route("/api/plugins/import", post(plugins::post_plugin_import))
+        .route("/api/plugins/validate", post(plugins::post_plugin_validate))
+        .route("/api/plugins/from-template", post(plugins::post_plugin_from_template))
+        .route(
+            "/api/plugins/{id}",
+            get(plugins::get_plugin)
+                .put(plugins::put_plugin)
+                .patch(plugins::patch_plugin)
+                .delete(plugins::delete_plugin),
+        )
+        .route("/api/plugins/{id}/enable", post(plugins::post_plugin_enable))
+        .route("/api/plugins/{id}/disable", post(plugins::post_plugin_disable))
+        .route("/api/plugins/{id}/duplicate", post(plugins::post_plugin_duplicate))
+        .route("/api/plugins/{id}/export", get(plugins::get_plugin_export))
+        .route(
+            "/api/plugins/{id}/config",
+            get(plugins::get_plugin_config).put(plugins::put_plugin_config),
+        )
+        .route("/api/plugins/{id}/run", post(plugins::post_plugin_run))
+        .route(
+            "/api/plugins/{id}/logs",
+            get(plugins::get_plugin_logs).delete(plugins::delete_plugin_logs),
+        )
         .route("/api/version", get(version::version_handler))
-        .route("/api/version/check", get(version::check_updates_handler))
         .route("/api/system", get(system::get_system_stats))
+        .route("/api/system/monitor", get(system_monitor::get_system_monitor))
+        .route("/api/telegram-bot/status", get(telegram_bot::get_status))
+        .route("/api/telegram-bot/test", post(telegram_bot::post_test))
+        .route("/api/system/reboot-schedule", get(scheduled_reboot::get_status))
+        .route("/api/firewall", get(firewall::get_firewall))
+        .route(
+            "/api/firewall/rules",
+            post(firewall::post_firewall_rule)
+                .patch(firewall::patch_firewall_rule)
+                .delete(firewall::delete_firewall_rule),
+        )
+        .route("/api/firewall/rules/action", post(firewall::post_firewall_rule_action))
+        .route(
+            "/api/firewall/persistence",
+            get(firewall::get_firewall_persistence)
+                .post(firewall::post_firewall_persistence)
+                .put(firewall::put_firewall_persistence),
+        )
+        .route("/api/firewall/export", get(firewall::get_firewall_export))
+        .route("/api/firewall/history", post(firewall::post_firewall_history))
+        .route("/api/firewall/logs", get(firewall::get_firewall_logs))
+        .route("/api/firewall/preview", post(firewall::post_firewall_preview))
+        .route("/api/firewall/connectivity", get(firewall::get_firewall_connectivity))
+        .route("/api/firewall/confirm", post(firewall::post_firewall_confirm))
+        .route("/api/firewall/snapshot", post(firewall::post_firewall_snapshot))
+        .route(
+            "/api/firewall/profiles",
+            get(firewall::get_firewall_profiles).post(firewall::post_firewall_profile),
+        )
+        .route(
+            "/api/firewall/profiles/action",
+            post(firewall::post_firewall_profile_action),
+        )
         .route(
             "/api/rule-providers",
             get(provider_inspector::get_rule_providers_content).put(provider_inspector::put_rule_providers_content),
@@ -531,8 +586,33 @@ async fn main() {
         )
         .route("/api/healthcheck/all", post(healthchecker::post_healthcheck_all))
         .route("/api/device-list", get(api_relay::get_device_list))
-        .route("/api/update", post(updater::post_update))
-        .route("/api/update/control", post(updater::post_update_control))
+        .route("/api/connections", get(connections::get_connections))
+        .route("/api/connections/overview", get(connections::get_connections_overview))
+        .route("/api/devices", get(connections::get_devices))
+        .route("/api/connections/stream", get(connections::stream_connections))
+        .route(
+            "/api/xray-subscriptions",
+            get(xray_subscriptions::get_subscriptions)
+                .post(xray_subscriptions::post_subscription)
+                .patch(xray_subscriptions::patch_subscription)
+                .put(xray_subscriptions::put_refresh)
+                .delete(xray_subscriptions::delete_subscription),
+        )
+        .route(
+            "/api/xray-subscriptions/nodes",
+            get(xray_subscriptions::get_subscription_nodes)
+                .post(xray_subscriptions::post_subscription_nodes)
+                .delete(xray_subscriptions::delete_subscription_node),
+        )
+        .route(
+            "/api/xray-routes",
+            get(xray_routing::get_routes)
+                .post(xray_routing::post_route)
+                .patch(xray_routing::patch_route)
+                .delete(xray_routing::delete_route),
+        )
+        .route("/api/xray-routes/servers/test", post(xray_routing::post_server_test))
+        .route("/api/xray-routes/probe", post(xray_routing::post_route_probe))
         .route("/api/geo", get(geo::get_geo))
         .route("/api/geo/site", get(geo::get_geosite))
         .route("/api/geo/ip", get(geo::get_geoip))
@@ -541,11 +621,12 @@ async fn main() {
             get(dns::get_dns).post(dns::post_dns).delete(dns::delete_dns),
         )
         .route("/api/auth/logout", post(auth::post_logout))
+        .route("/api/auth/logout-all", post(auth::post_logout_all))
+        .route("/api/auth/password", post(auth::post_change_password))
         .route("/api/auth/reset", post(auth::post_auth_reset))
         .route("/clash/{*path}", any(api_relay::proxy_http))
         .route("/clash-ws/{*path}", get(api_relay::proxy_ws))
         .route("/ws/log", get(websocket::log_ws_handler))
-        .route("/ws/updater", get(websocket::update_ws_handler))
         .route_layer(middleware::from_fn({
             let state = state.clone();
             move |req, next| {
@@ -563,7 +644,11 @@ async fn main() {
         .merge(insecure_api)
         .fallback(frontend_embedder::serve)
         .layer(CorsLayer::permissive())
-        .with_state(state);
+        .with_state(state.clone());
+    xray_subscriptions::spawn_scheduler(state.clone());
+    scheduled_reboot::spawn_scheduler(state.clone());
+    telegram_bot::spawn(state.clone());
+    tokio::spawn(firewall::restore_persistent_rules());
     let addr: SocketAddr = format!("0.0.0.0:{}", cli.port)
         .parse()
         .unwrap_or_else(|e| report_process_error(&format!("Error listening on 0.0.0.0:{}: {}", cli.port, e)));
@@ -633,10 +718,7 @@ fn load_settings() -> AppSettings {
     };
 
     match serde_json::from_str::<AppSettings>(&content) {
-        Ok(mut s) => {
-            s.normalize_proxies();
-            s
-        }
+        Ok(s) => s,
         Err(e) => {
             log("ERROR", format!("Ошибка парсинга {}: {}", path, e));
             AppSettings::default()

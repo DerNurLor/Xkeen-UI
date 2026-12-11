@@ -18,27 +18,11 @@ export function clashWsUrl(port: string, path: string, secret?: string | null, u
 
 type WsMessageHandler = (data: WsMessage) => void
 
-export interface UpdateEvent {
-  type: 'stage' | 'log' | 'progress' | 'done'
-  seq?: number
-  stage?: string
-  ts?: string
-  level?: string
-  message?: string
-  downloaded?: number
-  total?: number
-  speed?: number
-  success?: boolean
-  error?: string | null
-}
-
 export interface WsMessage {
   type: string
   lines?: string[]
   content?: string
   error?: string
-  event?: UpdateEvent
-  history?: UpdateEvent[]
 }
 
 function useReconnectingSocket(getPath: () => string, onMessage: WsMessageHandler, enabled = true) {
@@ -134,8 +118,4 @@ export function useWebSocket(onMessage: WsMessageHandler) {
   const reload = useCallback((filter?: string) => send({ type: 'reload', query: filter ?? '' }), [send])
 
   return { switchFile, applyFilter, clearLog, reload }
-}
-
-export function useUpdateWebSocket(onMessage: WsMessageHandler, enabled: boolean) {
-  useReconnectingSocket(() => '/ws/updater', onMessage, enabled)
 }

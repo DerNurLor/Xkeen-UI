@@ -1,3 +1,4 @@
+import { Alert, AlertAction, AlertDescription } from '@/components/ui/alert'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -10,7 +11,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog'
-import { Alert, AlertAction, AlertDescription } from '@/components/ui/alert'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group'
 import { Label } from '@/components/ui/label'
@@ -21,13 +22,12 @@ import { Switch } from '@/components/ui/switch'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
-import { Badge } from '@/components/ui/badge'
 import { IconAlertCircle, IconDeviceFloppy, IconInfoCircle, IconSearch, IconTrash, IconX } from '@tabler/icons-react'
 import * as jsyaml from 'js-yaml'
-import { isNode, isSeq, parseDocument, YAMLMap, type Document } from 'yaml'
 import { memo, useCallback, useEffect, useMemo, useState } from 'react'
+import { isNode, isSeq, parseDocument, YAMLMap, type Document } from 'yaml'
 import { apiCall, clashFetch } from '../../../lib/api'
-import { useAppContext, useDnsStatusStore, fetchDnsStatus } from '../../../lib/store'
+import { fetchDnsStatus, useAppContext, useDnsStatusStore } from '../../../lib/store'
 import type { Config } from '../../../lib/types'
 
 const SETUP_FILTER_STORAGE_KEY = 'dnsSetupFilter'
@@ -489,9 +489,9 @@ export const DnsPanel = memo(function DnsPanel() {
 
         const mihomoMessage = mihomoError instanceof Error ? mihomoError.message : String(mihomoError)
         if (!rollbackResult.success) {
-          throw new Error(`${mihomoMessage}. Не удалось откатить config.yaml: ${rollbackResult.error}`)
+          throw new Error(`${mihomoMessage}. Не удалось откатить config.yaml: ${rollbackResult.error}`, { cause: mihomoError })
         }
-        throw new Error(mihomoMessage)
+        throw new Error(mihomoMessage, { cause: mihomoError })
       }
 
       await refreshConfigs()

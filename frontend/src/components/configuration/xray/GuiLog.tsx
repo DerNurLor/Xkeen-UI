@@ -1,10 +1,10 @@
 import { Switch } from '@/components/ui/switch'
+import { parse as parseJsonc } from 'jsonc-parser'
 import { useCallback, useState } from 'react'
 import { apiCall } from '../../../lib/api'
 import { useAppActions, useCoreRuntimeState, useSettings } from '../../../lib/store'
 import type { Config } from '../../../lib/types'
 import { cn } from '../../../lib/utils'
-import { parse as parseJsonc } from 'jsonc-parser'
 import type { CodeMirrorRef } from '../CodeMirror'
 
 const LOG_LEVELS = ['none', 'error', 'warning', 'info', 'debug'] as const

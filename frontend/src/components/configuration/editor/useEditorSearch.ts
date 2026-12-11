@@ -1,7 +1,7 @@
-import { openSeededSearchPanel } from './search/searchExtension'
 import type { EditorView } from '@codemirror/view'
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import type { SearchBridge, SearchPanelHandle } from './search/searchExtension'
+import { openSeededSearchPanel } from './search/searchExtension'
 
 const mountedViewRefs: RefObject<EditorView | null>[] = []
 

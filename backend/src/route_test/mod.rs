@@ -165,8 +165,7 @@ fn is_valid_domain(domain: &str) -> bool {
 }
 
 /// Контекст одной проверки: цель + параметры запроса, общие для mihomo и xray движков.
-/// Поля читаются в `mihomo::Engine::evaluate`/`xray::Engine::evaluate` — пока те заглушки,
-/// компилятор считает поля неиспользуемыми.
+/// Поля читаются в `mihomo::Engine::evaluate` и `xray::Engine::evaluate`.
 #[allow(dead_code)]
 pub struct TestContext {
     pub target: Target,
@@ -176,8 +175,7 @@ pub struct TestContext {
     pub inbound_tag: Option<String>,
 }
 
-/// Итог сравнения (три исхода, как в дизайне): правило сработало, дошли до дефолта, или сбой.
-/// `Matched` пока не конструируется — заглушки движков всегда возвращают `Error`.
+/// Итог сравнения: правило сработало, дошли до дефолта или произошёл сбой.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]

@@ -1,13 +1,13 @@
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { Badge } from '@/components/ui/badge'
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { copyText } from '@/lib/utils'
 import { IconCheck, IconCopy, IconFileUpload, IconPlus, IconX } from '@tabler/icons-react'
 import * as jsyaml from 'js-yaml'
 import { useRef, useState } from 'react'
-import { useModalContext, useAppContext } from '../../lib/store'
+import { useAppContext, useModalContext } from '../../lib/store'
 
 type AmneziaVersion = '1.0' | '1.5' | '2.0' | '3.0' | '3.1'
 

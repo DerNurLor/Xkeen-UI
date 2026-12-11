@@ -4,13 +4,13 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
+base64 = "0.22"
 argon2 = { version = "0.6" }
 axum = { version = "0.8", features = ["ws"] }
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 colored = "3"
 dns-lookup = "4"
-flate2 = "1.1"
 futures-util = "0.3"
 http = "1.4.0"
 maxminddb = { version = "0.32.0", default-features = false, features = ["mmap"] }
@@ -30,6 +30,7 @@ regex-lite = "0.1.9"
 reqwest = { version = "0.12", default-features = false, features = [
   "json",
   "rustls-tls",
+  "socks",
   "stream",
   "blocking",
 ] }
@@ -49,14 +50,14 @@ tokio = { version = "1", features = [
   "sync",
   "io-util",
   "net",
+  "time",
 ] }
 tokio-tungstenite = "0.30"
 tower-http = { version = "0.7", features = ["fs", "cors", "set-header"] }
 urlencoding = "2.1"
+url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 yaml-rust2 = { version = "0.13", default-features = false }
-zip = { version = "9", default-features = false, features = ["deflate"] }
-semver = "1.0.28"
 similar = "3.2.1"
 
 [dev-dependencies]

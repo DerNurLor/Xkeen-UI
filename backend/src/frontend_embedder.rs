@@ -3,11 +3,18 @@ use axum::http::{Uri, header};
 use axum::response::Response;
 use rust_embed::Embed;
 
+// rust-embed expands the whole directory in a proc macro, but Cargo does not
+// reliably notice an already-built bundle changing inside that directory.
+// Vite rewrites index.html on every bundle change, so tracking this file with
+// include_bytes! guarantees that the backend is rebuilt with the current UI.
+const FRONTEND_BUILD_TRIGGER: &[u8] = include_bytes!("../dist/index.html");
+
 #[derive(Embed)]
-#[folder = "../frontend/dist"]
+#[folder = "dist"]
 struct StaticFiles;
 
 pub async fn serve(uri: Uri) -> Response {
+    let _ = FRONTEND_BUILD_TRIGGER;
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
 

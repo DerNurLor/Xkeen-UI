@@ -18,19 +18,19 @@ import { Popover, PopoverContent, PopoverHeader, PopoverTitle, PopoverTrigger } 
 import { Spinner } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
-import { LazyMotion, domAnimation, m } from 'framer-motion'
 import {
   IconBolt,
   IconChevronDown,
   IconChevronUp,
   IconCircleArrowRightFilled,
   IconLoader2,
-  IconPlugX,
-  IconSearch,
-  IconScaleOff,
-  IconX,
   IconPin,
+  IconPlugX,
+  IconScaleOff,
+  IconSearch,
+  IconX,
 } from '@tabler/icons-react'
+import { LazyMotion, domAnimation, m } from 'framer-motion'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { DISPLAY_EVENT, readSelectorDisplay } from './SelectorDisplaySettings'
 
@@ -686,8 +686,8 @@ const SelectorCombobox = memo(function SelectorCombobox({
           'w-full cursor-pointer! justify-between font-normal',
           isFixed ? 'border-emerald-400 dark:border-emerald-400' : 'border-blue-500/40 dark:border-blue-500/40',
           isFixed
-            ? 'hover:border-emerald-400 dark:hover:border-emerald-400 hover:bg-emerald-500/10! dark:hover:bg-emerald-500/10!'
-            : 'hover:border-blue-500/40 dark:hover:border-blue-500/40 hover:bg-blue-500/10! dark:hover:bg-blue-500/10!',
+            ? 'hover:border-emerald-400 hover:bg-emerald-500/10! dark:hover:border-emerald-400 dark:hover:bg-emerald-500/10!'
+            : 'hover:border-blue-500/40 hover:bg-blue-500/10! dark:hover:border-blue-500/40 dark:hover:bg-blue-500/10!',
           isOpen &&
             (isFixed
               ? 'border-[#34d399]! shadow-[0_0_0_3px_rgba(52,211,153,0.2)]!'
@@ -704,12 +704,19 @@ const SelectorCombobox = memo(function SelectorCombobox({
             />
           )}
           <span className={cn('truncate', !value && 'text-muted-foreground')}>
-            <ComboboxValue>{(proxyName: string | null) => proxyName ?? (lockSelection || isSmart ? 'Автовыбор' : 'Выберите прокси')}</ComboboxValue>
+            <ComboboxValue>
+              {(proxyName: string | null) => proxyName ?? (lockSelection || isSmart ? 'Автовыбор' : 'Выберите прокси')}
+            </ComboboxValue>
           </span>
         </span>
       </ComboboxTrigger>
       <ComboboxContent className={isFixed ? 'border-emerald-400/40' : 'border-blue-500/40'}>
-        <ComboboxInput fullWidth showTrigger={false} placeholder="Поиск" className="border-input/20! has-[[data-slot=input-group-control]:focus-visible]:border-input! has-[[data-slot=input-group-control]:focus-visible]:shadow-none! has-[[data-slot=input-group-control]:focus-visible]:ring-0! m-1 h-8 w-auto shadow-none">
+        <ComboboxInput
+          fullWidth
+          showTrigger={false}
+          placeholder="Поиск"
+          className="border-input/20! has-[[data-slot=input-group-control]:focus-visible]:border-input! m-1 h-8 w-auto shadow-none has-[[data-slot=input-group-control]:focus-visible]:shadow-none! has-[[data-slot=input-group-control]:focus-visible]:ring-0!"
+        >
           <InputGroupAddon align="inline-start">
             <IconSearch />
           </InputGroupAddon>
@@ -785,8 +792,17 @@ const SelectorRow = memo(function SelectorRow({
   const pickerHeaderRef = useRef<HTMLDivElement>(null)
   const pickerGridRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
-  const isTestingSelected = useSelectorsStore((s) => (!!selector?.now ? !!s.testingSingle[selector.now] : false))
+  const isTestingSelected = useSelectorsStore((s) => (selector?.now ? !!s.testingSingle[selector.now] : false))
   const isPickerOpen = activePickerSelector === selectorName
+  const isTestingSmart = useSelectorsStore((s) => !!s.testingAll[selectorName])
+  const hideUnavailable = useSettings((s) => s.hideUnavailableProxies)
+  const hideCounter = useSettings((s) => s.hideUnavailableProxiesCounter)
+  const sortOrder = useSettings((s) => s.proxySortOrder)
+  const allProxiesMap = useProxiesStore((s) => s.proxies as Record<string, ProxyInfo | undefined>)
+  const allProxies = selector?.all ?? []
+  const autoPolicy = AUTO_POLICY_TYPES.has(selector?.type ?? '')
+  const lockSelection = selector?.type === 'LoadBalance'
+  const isSmart = selector ? isSmartType(selector.type) : false
 
   useEffect(() => {
     const media = window.matchMedia('(max-width: 767px)')
@@ -838,19 +854,6 @@ const SelectorRow = memo(function SelectorRow({
     return () => window.cancelAnimationFrame(frame)
   }, [isMobileViewport, isPickerOpen])
 
-  if (!selector) return null
-
-  const allProxies = selector.all ?? []
-  const autoPolicy = AUTO_POLICY_TYPES.has(selector.type)
-  const lockSelection = selector.type === 'LoadBalance'
-  const isSmart = isSmartType(selector.type)
-  const isTestingSmart = useSelectorsStore((s) => !!s.testingAll[selectorName])
-
-  const hideUnavailable = useSettings((s) => s.hideUnavailableProxies)
-  const hideCounter = useSettings((s) => s.hideUnavailableProxiesCounter)
-  const sortOrder = useSettings((s) => s.proxySortOrder)
-  const allProxiesMap = useProxiesStore((s) => s.proxies as Record<string, ProxyInfo | undefined>)
-
   const filteredSortedProxies = useMemo(() => {
     let result = allProxies
     if (hideUnavailable) {
@@ -880,7 +883,7 @@ const SelectorRow = memo(function SelectorRow({
   const selectedDelay = selectedProxy
     ? getLastDelay(selectedProxy)
     : isSmart
-      ? (getLastDelay(selector) ?? (smartNodeDelays.length ? Math.min(...smartNodeDelays) : null))
+      ? ((selector ? getLastDelay(selector) : null) ?? (smartNodeDelays.length ? Math.min(...smartNodeDelays) : null))
       : null
   const showSelectedDelay = selectedDelay !== null && selectedDelay > 0
   const selectedDigits = showSelectedDelay && selectedDelay ? String(selectedDelay).length : 0
@@ -891,6 +894,8 @@ const SelectorRow = memo(function SelectorRow({
     const normalized = query.toLocaleLowerCase()
     return filteredSortedProxies.filter((name) => name.toLocaleLowerCase().includes(normalized))
   }, [filteredSortedProxies, searchQuery])
+
+  if (!selector) return null
 
   async function handleFlushSmartConfirm() {
     setFlushConfirmOpen(false)
@@ -957,7 +962,7 @@ const SelectorRow = memo(function SelectorRow({
         aria-label={`Открыть селектор ${selectorName}`}
         aria-haspopup="dialog"
         aria-expanded={isOpen}
-        className='border-border bg-input-background hover:bg-input-background-hover! flex w-full min-w-0 flex-col gap-2 rounded-xl border px-2.5 pt-2 pb-2.5 text-left transition-colors sm:px-3 sm:pt-2.5 sm:pb-3'
+        className="border-border bg-input-background hover:bg-input-background-hover! flex w-full min-w-0 flex-col gap-2 rounded-xl border px-2.5 pt-2 pb-2.5 text-left transition-colors sm:px-3 sm:pt-2.5 sm:pb-3"
       >
         <span className="flex min-w-0 items-center justify-between gap-2">
           <span className="truncate text-[15px] font-medium">{selectorName}</span>

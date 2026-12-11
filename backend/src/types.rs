@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::BufReader;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
-use std::time::Instant;
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, broadcast};
 use tokio::task::AbortHandle;
 
 pub const APP_CONFIG: &str = "/opt/etc/xkeen/xkeen-ui.json";
@@ -19,6 +17,7 @@ pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 pub const XKEEN_CONF_DIR: &str = "/opt/etc/xkeen";
 pub const XKEEN_CONF: &str = "/opt/etc/xkeen/xkeen.json";
 pub const XKEEN_UI_LOG: &str = "/opt/var/log/xkeen-ui.log";
+pub const XRAY_ROOT_DIR: &str = "/opt/etc/xray";
 pub const XRAY_ASSET_DIR: &str = "/opt/etc/xray/dat";
 pub const XRAY_CONF_DIR: &str = "/opt/etc/xray/configs";
 
@@ -103,169 +102,12 @@ pub struct AppState {
     pub settings: Arc<RwLock<AppSettings>>,
     pub init_file: Arc<RwLock<Option<String>>>,
     pub http_client: reqwest::Client,
-    /// Клиент без общего таймаута запроса — для загрузки файлов обновлений (прогресс отменяется вручную).
-    pub update_client: reqwest::Client,
-    pub update_checker: UpdateChecker,
-    pub update_session: UpdateSession,
     pub geo_cache: Arc<RwLock<GeoCache>>,
     pub log_tx: Arc<broadcast::Sender<String>>,
     pub log_watcher: Arc<Mutex<Option<AbortHandle>>>,
     pub app_config_lock: Arc<Mutex<()>>,
     pub debug: bool,
     pub rci_token: Option<String>,
-}
-
-#[derive(Clone, Default)]
-pub struct UpdateChecker {
-    pub ui_outdated: Arc<RwLock<bool>>,
-    pub core_outdated: Arc<RwLock<bool>>,
-    pub last_ui_check: Arc<RwLock<Option<Instant>>>,
-    pub last_core_check: Arc<RwLock<Option<Instant>>>,
-    pub last_ui_failure: Arc<RwLock<Option<Instant>>>,
-    pub last_core_failure: Arc<RwLock<Option<Instant>>>,
-    pub last_ui_toast: Arc<RwLock<Option<Instant>>>,
-    pub last_core_toast: Arc<RwLock<Option<Instant>>>,
-    pub ui_latest_tag: Arc<RwLock<Option<String>>>,
-    pub core_latest_tag: Arc<RwLock<Option<String>>>,
-}
-
-/// Событие процесса обновления с монотонным номером — рассылается по WebSocket
-/// и копится в истории сессии. `seq` позволяет получателям дедуплицировать
-/// события, приходящие и из истории, и из broadcast-потока.
-#[derive(Clone, Serialize)]
-pub struct UpdateEvent {
-    pub seq: u64,
-    #[serde(flatten)]
-    pub data: UpdateEventData,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum UpdateEventData {
-    Stage { stage: String },
-    Log { ts: String, level: String, message: String },
-    Progress { downloaded: u64, total: u64, speed: f64 },
-    Done { success: bool, error: Option<String> },
-}
-
-/// Команда управляющих кнопок окна обновления.
-#[derive(Clone, Copy, PartialEq)]
-pub enum UpdateCtl {
-    Run,
-    Cancel,
-    Proxy,
-}
-
-#[derive(Clone)]
-pub struct UpdateSession {
-    pub events: broadcast::Sender<UpdateEvent>,
-    pub history: Arc<RwLock<Vec<UpdateEvent>>>,
-    pub control: Arc<watch::Sender<UpdateCtl>>,
-    pub ctl_rx: watch::Receiver<UpdateCtl>,
-    pub running: Arc<AtomicBool>,
-    seq: Arc<std::sync::Mutex<u64>>,
-}
-
-impl Default for UpdateSession {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl UpdateSession {
-    pub fn new() -> Self {
-        let (events, _) = broadcast::channel(512);
-        let (control, ctl_rx) = watch::channel(UpdateCtl::Run);
-        Self {
-            events,
-            history: Arc::new(RwLock::new(Vec::new())),
-            control: Arc::new(control),
-            ctl_rx,
-            running: Arc::new(AtomicBool::new(false)),
-            seq: Arc::new(std::sync::Mutex::new(0)),
-        }
-    }
-
-    pub fn emit(&self, data: UpdateEventData) {
-        let mut h = self.history.write().unwrap();
-        let seq = {
-            let mut counter = self.seq.lock().unwrap();
-            *counter += 1;
-            *counter
-        };
-        let event = UpdateEvent { seq, data };
-        if matches!(event.data, UpdateEventData::Progress { .. })
-            && matches!(
-                h.last(),
-                Some(UpdateEvent {
-                    data: UpdateEventData::Progress { .. },
-                    ..
-                })
-            )
-        {
-            h.pop();
-        }
-        h.push(event.clone());
-        if h.len() > 200 {
-            let excess = h.len() - 200;
-            h.drain(..excess);
-        }
-        _ = self.events.send(event);
-    }
-
-    pub fn stage(&self, stage: &str) {
-        self.emit(UpdateEventData::Stage { stage: stage.into() });
-    }
-
-    pub fn log(&self, level: &str, message: impl Into<String>) {
-        self.emit(UpdateEventData::Log {
-            ts: chrono::Local::now().format("%H:%M:%S").to_string(),
-            level: level.into(),
-            message: message.into(),
-        });
-    }
-
-    pub fn progress(&self, downloaded: u64, total: u64, speed: f64) {
-        self.emit(UpdateEventData::Progress {
-            downloaded,
-            total,
-            speed,
-        });
-    }
-
-    pub fn done(&self, success: bool, error: Option<String>) {
-        self.emit(UpdateEventData::Done { success, error });
-    }
-
-    pub fn cancelled(&self) -> bool {
-        *self.ctl_rx.borrow() == UpdateCtl::Cancel
-    }
-
-    /// Атомарно начинает сессию обновления; false, если обновление уже выполняется.
-    pub fn try_begin(&self) -> bool {
-        if self
-            .running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return false;
-        }
-        self.history.write().unwrap().clear();
-        _ = self.control.send(UpdateCtl::Run);
-        true
-    }
-
-    pub fn finish(&self) {
-        self.running.store(false, Ordering::Relaxed);
-    }
-
-    pub fn cancel(&self) {
-        _ = self.control.send(UpdateCtl::Cancel);
-    }
-
-    pub fn switch_to_proxy(&self) {
-        _ = self.control.send(UpdateCtl::Proxy);
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -283,48 +125,6 @@ pub struct GuiSettings {
     pub outbounds: bool,
     pub log: bool,
     pub auto_apply: bool,
-}
-
-pub const DEFAULT_CHECK_INTERVAL_HOURS: u32 = 2;
-pub const MAX_CHECK_INTERVAL_HOURS: u32 = 24;
-
-fn deserialize_check_interval<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum LegacyOrHours {
-        Legacy(bool),
-        Hours(u32),
-    }
-    Ok(match LegacyOrHours::deserialize(deserializer)? {
-        LegacyOrHours::Legacy(enabled) => u32::from(enabled) * DEFAULT_CHECK_INTERVAL_HOURS,
-        LegacyOrHours::Hours(hours) => hours,
-    })
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UpdaterSettings {
-    #[serde(deserialize_with = "deserialize_check_interval")]
-    pub auto_check_ui: u32,
-    #[serde(deserialize_with = "deserialize_check_interval")]
-    pub auto_check_core: u32,
-    pub backup_core: bool,
-    pub github_proxy: Vec<String>,
-    pub xray_repo: String,
-    pub mihomo_repo: String,
-}
-
-impl Default for UpdaterSettings {
-    fn default() -> Self {
-        Self {
-            github_proxy: vec!["https://gh-proxy.com".into(), "https://ghfast.top".into()],
-            xray_repo: "https://github.com/XTLS/Xray-core".into(),
-            mihomo_repo: "https://github.com/MetaCubeX/mihomo".into(),
-            backup_core: false,
-            auto_check_ui: DEFAULT_CHECK_INTERVAL_HOURS,
-            auto_check_core: DEFAULT_CHECK_INTERVAL_HOURS,
-        }
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -385,6 +185,7 @@ pub struct AuthSettings {
     pub enabled: bool,
     pub password_hash: Option<String>,
     pub session_ids: Vec<String>,
+    pub must_change_password: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -408,7 +209,7 @@ pub struct UiSettings {
     pub hidden_files: Vec<String>,
 }
 
-pub const DEFAULT_CONFIG_HISTORY_MAX_SNAPSHOTS: usize = 0;
+pub const DEFAULT_CONFIG_HISTORY_MAX_SNAPSHOTS: usize = 20;
 pub const MAX_CONFIG_HISTORY_SNAPSHOTS: usize = 100;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -425,6 +226,54 @@ impl Default for ConfigHistorySettings {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RebootScheduleSettings {
+    pub enabled: bool,
+    pub time: String,
+    /// ISO weekday numbers: Monday = 1, Sunday = 7.
+    pub weekdays: Vec<u8>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelegramBotSettings {
+    pub enabled: bool,
+    pub token: String,
+    pub allowed_chat_ids: Vec<i64>,
+    pub panel_url: String,
+    /// direct | subscription | server
+    pub route_mode: String,
+    pub subscription_id: String,
+    pub server_tag: String,
+    pub notify_service_events: bool,
+}
+
+impl Default for TelegramBotSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            token: String::new(),
+            allowed_chat_ids: Vec::new(),
+            panel_url: String::new(),
+            route_mode: "direct".into(),
+            subscription_id: String::new(),
+            server_tag: String::new(),
+            notify_service_events: true,
+        }
+    }
+}
+
+impl Default for RebootScheduleSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            time: "04:00".into(),
+            weekdays: (1..=7).collect(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct PluginsSettings {
@@ -435,7 +284,6 @@ pub struct PluginsSettings {
 #[derive(Clone, Serialize, Default)]
 pub struct AppSettings {
     pub gui: GuiSettings,
-    pub updater: UpdaterSettings,
     pub log: LogSettings,
     pub clash_api: ClashApiSettings,
     pub append_config_paths: AppendConfigPaths,
@@ -443,6 +291,8 @@ pub struct AppSettings {
     pub plugins: PluginsSettings,
     pub ui: UiSettings,
     pub config_history: ConfigHistorySettings,
+    pub reboot_schedule: RebootScheduleSettings,
+    pub telegram_bot: TelegramBotSettings,
 }
 
 impl<'de> Deserialize<'de> for AppSettings {
@@ -454,8 +304,6 @@ impl<'de> Deserialize<'de> for AppSettings {
         struct RawConfig {
             #[serde(default)]
             gui: GuiSettings,
-            #[serde(default)]
-            updater: UpdaterSettings,
             #[serde(default)]
             log: LogSettings,
             #[serde(default)]
@@ -470,6 +318,10 @@ impl<'de> Deserialize<'de> for AppSettings {
             ui: UiSettings,
             #[serde(default)]
             config_history: ConfigHistorySettings,
+            #[serde(default)]
+            reboot_schedule: RebootScheduleSettings,
+            #[serde(default)]
+            telegram_bot: TelegramBotSettings,
             #[serde(rename = "timezoneOffset")]
             legacy_tz: Option<i32>,
         }
@@ -479,7 +331,6 @@ impl<'de> Deserialize<'de> for AppSettings {
         }
         Ok(Self {
             gui: raw.gui,
-            updater: raw.updater,
             log: raw.log,
             clash_api: raw.clash_api,
             append_config_paths: raw.append_config_paths,
@@ -487,26 +338,13 @@ impl<'de> Deserialize<'de> for AppSettings {
             plugins: raw.plugins,
             ui: raw.ui,
             config_history: raw.config_history,
+            reboot_schedule: raw.reboot_schedule,
+            telegram_bot: raw.telegram_bot,
         })
     }
 }
 
 impl AppSettings {
-    pub fn normalize_proxies(&mut self) {
-        self.updater.github_proxy = self
-            .updater
-            .github_proxy
-            .iter()
-            .map(|p| {
-                if p.starts_with("http") {
-                    p.to_string()
-                } else {
-                    format!("https://{}", p.trim_start_matches("://"))
-                }
-            })
-            .collect();
-    }
-
     pub fn validate_plugins(&self) -> Result<(), String> {
         for router in &self.plugins.routers {
             if router.host.trim().is_empty() {
@@ -515,6 +353,41 @@ impl AppSettings {
             if router.port == 0 {
                 return Err("Неверный порт роутера".into());
             }
+        }
+        Ok(())
+    }
+
+    pub fn validate_telegram_bot(&mut self) -> Result<(), String> {
+        let bot = &mut self.telegram_bot;
+        bot.token = bot.token.trim().to_string();
+        bot.panel_url = bot.panel_url.trim().trim_end_matches('/').to_string();
+        bot.subscription_id = bot.subscription_id.trim().to_string();
+        bot.server_tag = bot.server_tag.trim().to_string();
+        bot.allowed_chat_ids.sort_unstable();
+        bot.allowed_chat_ids.dedup();
+        if !matches!(bot.route_mode.as_str(), "direct" | "subscription" | "server") {
+            return Err("Неизвестный режим маршрута Telegram-бота".into());
+        }
+        if !bot.token.is_empty() {
+            let Some((id, secret)) = bot.token.split_once(':') else {
+                return Err("Токен Telegram должен иметь формат 123456:ABC…".into());
+            };
+            if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) || secret.len() < 20 {
+                return Err("Некорректный токен Telegram-бота".into());
+            }
+        }
+        if bot.enabled && bot.token.is_empty() {
+            return Err("Укажите токен Telegram-бота перед включением".into());
+        }
+        if bot.route_mode == "subscription" && bot.subscription_id.is_empty() {
+            return Err("Выберите подписку для Telegram-бота".into());
+        }
+        if bot.route_mode == "server" && bot.server_tag.is_empty() {
+            return Err("Выберите сервер для Telegram-бота".into());
+        }
+        if !bot.panel_url.is_empty() && !bot.panel_url.starts_with("http://") && !bot.panel_url.starts_with("https://")
+        {
+            return Err("Адрес панели должен начинаться с http:// или https://".into());
         }
         Ok(())
     }
@@ -529,16 +402,38 @@ pub struct ApiResponse<T> {
     pub data: Option<T>,
 }
 
-#[derive(Deserialize)]
-pub struct UpdateReq {
-    pub core: String,
-    pub version: String,
-    pub backup_core: bool,
-    #[serde(default)]
-    pub assets: Vec<String>,
-}
+#[cfg(test)]
+mod telegram_settings_tests {
+    use super::*;
 
-#[derive(Deserialize)]
-pub struct UpdateControlReq {
-    pub action: String,
+    #[test]
+    fn telegram_bot_allows_owner_bootstrap_with_whoami() {
+        let mut settings = AppSettings::default();
+        settings.telegram_bot.enabled = true;
+        settings.telegram_bot.token = "123456:abcdefghijklmnopqrstuvwxyz".into();
+        settings.validate_telegram_bot().unwrap();
+        assert!(settings.telegram_bot.allowed_chat_ids.is_empty());
+    }
+
+    #[test]
+    fn telegram_bot_normalizes_and_deduplicates() {
+        let mut settings = AppSettings::default();
+        settings.telegram_bot.token = " 123456:abcdefghijklmnopqrstuvwxyz ".into();
+        settings.telegram_bot.allowed_chat_ids = vec![42, -100, 42];
+        settings.telegram_bot.panel_url = " https://router.example/ ".into();
+        settings.validate_telegram_bot().unwrap();
+        assert_eq!(settings.telegram_bot.allowed_chat_ids, vec![-100, 42]);
+        assert_eq!(settings.telegram_bot.panel_url, "https://router.example");
+        assert_eq!(settings.telegram_bot.token, "123456:abcdefghijklmnopqrstuvwxyz");
+    }
+
+    #[test]
+    fn telegram_bot_requires_selected_vpn_target() {
+        let mut settings = AppSettings::default();
+        settings.telegram_bot.route_mode = "server".into();
+        assert_eq!(
+            settings.validate_telegram_bot().unwrap_err(),
+            "Выберите сервер для Telegram-бота"
+        );
+    }
 }

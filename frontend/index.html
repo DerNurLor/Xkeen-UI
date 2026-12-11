@@ -5,12 +5,17 @@
     <link rel="icon" type="image/png" href="/src/assets/favicon.png" />
     <link rel="apple-touch-icon" href="/src/assets/favicon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="darkreader-lock" />
     <script>
-      (() => {
+      ;(() => {
         const theme = localStorage.getItem('theme')
         const resolvedTheme = theme === 'light' || theme === 'dark' || theme === 'auto' ? theme : 'auto'
         const isDark = resolvedTheme === 'dark' || (resolvedTheme === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches)
-        document.documentElement.classList.toggle('dark', isDark)
+        const root = document.documentElement
+        root.classList.toggle('dark', isDark)
+        root.dataset.themeMode = isDark ? 'dark' : 'light'
+        root.style.colorScheme = isDark ? 'dark' : 'only light'
       })()
     </script>
     <title>XKeen UI</title>
